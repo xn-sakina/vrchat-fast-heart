@@ -1,0 +1,54 @@
+[package]
+name = "vrchat-fast-heart"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Native BLE heart-rate to OSC bridge for VRChat"
+license = "MIT"
+
+[[bin]]
+name = "vrchat-fast-heart"
+path = "src/main.rs"
+
+[[bin]]
+name = "osc-server"
+path = "src/bin/osc_server.rs"
+
+[dependencies]
+anyhow = "1"
+btleplug = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures = "0.3"
+gpui = "0.2.0"
+gpui-component = { git = "https://github.com/longbridge/gpui-component", tag = "v0.2.0" }
+rosc = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+sys-locale = "0.3"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_System_Power"] }
+
+[package.metadata.bundle]
+name = "VRChat Fast Heart"
+identifier = "dev.vrchat-fast-heart.app"
+icon = []
+version = "1.0.0"
+copyright = "Copyright (c) 2026"
+category = "Utility"
+short_description = "BLE heart-rate to OSC bridge"
+long_description = "A lightweight native desktop app that reads standard BLE Heart Rate Service data and reports fresh heart rate values over OSC."
+osx_minimum_system_version = "11.0"
+osx_info_plist = "packaging/macos/Info.plist"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

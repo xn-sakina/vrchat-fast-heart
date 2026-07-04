@@ -1,0 +1,144 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod ble;
+mod config;
+mod gui;
+mod heart_chart;
+mod heart_rate;
+mod i18n;
+mod keep_alive;
+mod log_buffer;
+mod osc;
+mod single_instance;
+
+use std::borrow::Cow;
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use gpui::{
+    point, px, size, AppContext as _, Application, AssetSource, SharedString, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
+};
+use gpui_component::{scroll::ScrollbarShow, Root, Theme, ThemeMode};
+use tokio::runtime::Runtime;
+use tracing_subscriber::{fmt, EnvFilter};
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app-icon.svg");
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "app-icon.svg" => Some(Cow::Borrowed(APP_ICON_SVG)),
+            _ => None,
+        })
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(if path.is_empty() {
+            vec![SharedString::from("app-icon.svg")]
+        } else {
+            Vec::new()
+        })
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    init_logging();
+
+    let mut primary_instance = match single_instance::acquire().context(i18n::t(
+        i18n::default_language(),
+        i18n::keys::STARTUP_SINGLE_INSTANCE_FAILED,
+    ))? {
+        single_instance::InstanceStatus::Primary(instance) => instance,
+        single_instance::InstanceStatus::Existing => return Ok(()),
+    };
+    let activation_rx = primary_instance.take_activation_rx();
+
+    let runtime = Arc::new(Runtime::new().context(i18n::t(
+        i18n::default_language(),
+        i18n::keys::STARTUP_RUNTIME_FAILED,
+    ))?);
+    let shutdown_signal_rx = spawn_shutdown_signal_listener(&runtime);
+    let gpui_app = Application::new().with_assets(AppAssets);
+    let app_runtime = Arc::clone(&runtime);
+
+    gpui_app.run(move |cx| {
+        gpui_component::init(cx);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(980.), px(720.)), cx)),
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(16.), px(16.))),
+                ..Default::default()
+            }),
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
+        };
+        let runtime = Arc::clone(&app_runtime);
+
+        cx.open_window(window_options, |window, cx| {
+            window.activate_window();
+            window.set_window_title(i18n::t(i18n::default_language(), i18n::keys::APP_TITLE));
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                true
+            });
+            Theme::change(ThemeMode::Light, Some(window), cx);
+            Theme::global_mut(cx).scrollbar_show = ScrollbarShow::Always;
+            let view = cx.new(|cx| {
+                app::FastHeartApp::new(window, cx, runtime, activation_rx, shutdown_signal_rx)
+            });
+            cx.new(|cx| Root::new(view.into(), window, cx))
+        })
+        .expect(i18n::t(
+            i18n::default_language(),
+            i18n::keys::STARTUP_OPEN_WINDOW_FAILED,
+        ));
+    });
+
+    if let Ok(runtime) = Arc::try_unwrap(runtime) {
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+
+    Ok(())
+}
+
+fn spawn_shutdown_signal_listener(runtime: &Runtime) -> std_mpsc::Receiver<()> {
+    let (shutdown_tx, shutdown_rx) = std_mpsc::channel();
+    runtime.spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+    shutdown_rx
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = fmt().with_env_filter(filter).try_init();
+}

@@ -1,0 +1,1041 @@
+use std::collections::VecDeque;
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{px, AppContext as _, Context, Entity, ScrollHandle, Window};
+use gpui_component::{
+    input::{InputEvent, InputState},
+    scroll::ScrollbarState,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
+use crate::config::{self, DraftSettings, Settings};
+use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
+use crate::heart_rate::HeartRateSnapshot;
+use crate::i18n::{self, Language};
+use crate::keep_alive;
+use crate::log_buffer::{LogBuffer, LogLevel};
+use crate::osc;
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// UI refresh tick. Kept at 60 fps so the heart-rate chart's value transition
+/// animation stays smooth; the cost is a small constant redraw while the
+/// window is open, which is acceptable for this kind of utility.
+const UI_TICK: Duration = Duration::from_millis(16);
+const EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone)]
+pub enum BluetoothState {
+    Unknown,
+    Unavailable,
+    PoweredOff,
+    PoweredOn,
+    Scanning,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceState {
+    None,
+    Scanning,
+    Connecting(String),
+    Connected(ConnectedDevice),
+    /// User-initiated disconnect in progress; carries the device id so the UI
+    /// can keep showing the device while disabling the disconnect button.
+    Disconnecting(ConnectedDevice),
+    Unsupported(String, String),
+    Disconnected(Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub enum ReportState {
+    Idle,
+    Starting,
+    Reporting,
+    Stopping,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfigState {
+    Clean,
+    Dirty,
+    Saving,
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    BluetoothStateChanged(BluetoothState),
+    DevicesUpdated(Vec<DiscoveredDevice>),
+    DeviceConnecting(String),
+    DeviceConnected(ConnectedDevice),
+    DeviceUnsupported {
+        device_id: String,
+        reason: String,
+    },
+    DeviceDisconnected {
+        device_id: Option<String>,
+        reason: String,
+        recoverable: bool,
+    },
+    HeartRateUpdated(HeartRateSnapshot),
+    LastDeviceSaved {
+        device_id: String,
+        device_name: Option<String>,
+    },
+    ReportStarted,
+    ReportSendFailed {
+        error: String,
+        failed_count: u8,
+    },
+    ReportStopped {
+        reason: String,
+        failed: bool,
+        recoverable: bool,
+    },
+    ConfigSaved(Settings),
+    ConfigSaveFailed(String),
+    LanguageSaved(Language),
+    LanguageSaveFailed(String),
+    Log(LogLevel, String),
+}
+
+pub struct AppState {
+    pub bluetooth: BluetoothState,
+    pub device: DeviceState,
+    pub report: ReportState,
+    pub config: ConfigState,
+    pub settings: Settings,
+    pub draft_settings: DraftSettings,
+    pub devices: Vec<DiscoveredDevice>,
+    pub latest_heart_rate: Option<HeartRateSnapshot>,
+    pub heart_rate_history: VecDeque<HeartRateHistoryPoint>,
+    pub resume_report_after_reconnect: bool,
+    pub logs: LogBuffer,
+    pub shutting_down: bool,
+}
+
+impl AppState {
+    fn new(settings: Settings) -> Self {
+        let draft_settings = DraftSettings::from(&settings);
+        let mut logs = LogBuffer::new(600);
+        match config::settings_path() {
+            Ok(path) => logs.push(
+                LogLevel::Info,
+                i18n::tf(
+                    settings.language,
+                    i18n::keys::LOG_CONFIG_FILE,
+                    &[("path", path.display().to_string())],
+                ),
+            ),
+            Err(error) => logs.push(
+                LogLevel::Warn,
+                i18n::tf(
+                    settings.language,
+                    i18n::keys::LOG_CONFIG_PATH_FAILED,
+                    &[("error", error.to_string())],
+                ),
+            ),
+        }
+
+        Self {
+            bluetooth: BluetoothState::Unknown,
+            device: DeviceState::None,
+            report: ReportState::Idle,
+            config: ConfigState::Clean,
+            settings,
+            draft_settings,
+            devices: Vec::new(),
+            latest_heart_rate: None,
+            heart_rate_history: VecDeque::with_capacity(HEART_RATE_HISTORY_LIMIT),
+            resume_report_after_reconnect: false,
+            logs,
+            shutting_down: false,
+        }
+    }
+}
+
+pub struct FastHeartApp {
+    runtime: Arc<Runtime>,
+    pub(crate) state: AppState,
+    event_rx: mpsc::Receiver<AppEvent>,
+    event_tx: mpsc::Sender<AppEvent>,
+    ble_cmd_tx: mpsc::Sender<BleCommand>,
+    shutdown: CancellationToken,
+    heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
+    report_cancel: Option<CancellationToken>,
+    ble_handle: Option<JoinHandle<()>>,
+    keep_alive_handle: Option<JoinHandle<()>>,
+    report_handle: Option<JoinHandle<()>>,
+    config_save_handles: Vec<JoinHandle<()>>,
+    pub(crate) host_input: Entity<InputState>,
+    pub(crate) port_input: Entity<InputState>,
+    pub(crate) path_input: Entity<InputState>,
+    pub(crate) main_scroll_handle: ScrollHandle,
+    pub(crate) main_scrollbar_state: ScrollbarState,
+    pub(crate) device_scroll_handle: ScrollHandle,
+    pub(crate) device_scrollbar_state: ScrollbarState,
+    pub(crate) log_scroll_handle: ScrollHandle,
+    pub(crate) log_scrollbar_state: ScrollbarState,
+    pub(crate) log_should_scroll_to_bottom: bool,
+    pending_user_connect_id: Option<String>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl FastHeartApp {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        runtime: Arc<Runtime>,
+        activation_rx: std_mpsc::Receiver<()>,
+        shutdown_signal_rx: std_mpsc::Receiver<()>,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::channel(512);
+        let settings = match config::load_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                let _ = event_tx.try_send(AppEvent::Log(
+                    LogLevel::Error,
+                    i18n::tf(
+                        Settings::default().language,
+                        i18n::keys::LOG_CONFIG_LOAD_FAILED_DEFAULT,
+                        &[("error", error.to_string())],
+                    ),
+                ));
+                Settings::default()
+            }
+        };
+        window.set_window_title(i18n::t(settings.language, i18n::keys::APP_TITLE));
+        let state = AppState::new(settings.clone());
+        let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+
+        let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel(32);
+        let ble_handle = runtime.spawn(ble::run_ble_manager(
+            event_tx.clone(),
+            ble_cmd_rx,
+            heart_rate_tx.clone(),
+            settings.clone(),
+            shutdown.child_token(),
+        ));
+        let keep_alive_handle = runtime.spawn(keep_alive::run_keep_alive(
+            event_tx.clone(),
+            settings.language,
+            shutdown.child_token(),
+        ));
+
+        let host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("127.0.0.1")
+                .default_value(settings.osc_host.clone())
+        });
+        let port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("9000")
+                .default_value(settings.osc_port.to_string())
+        });
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/avatar/parameters/HeartRate")
+                .default_value(settings.osc_path.clone())
+        });
+        let _subscriptions = vec![
+            subscribe_input(cx, window, &host_input, |this, value| {
+                this.state.draft_settings.osc_host = value;
+            }),
+            subscribe_input(cx, window, &port_input, |this, value| {
+                this.state.draft_settings.osc_port = value;
+            }),
+            subscribe_input(cx, window, &path_input, |this, value| {
+                this.state.draft_settings.osc_path = value;
+            }),
+        ];
+
+        let _ = event_tx.try_send(AppEvent::Log(
+            LogLevel::Info,
+            i18n::t(settings.language, i18n::keys::LOG_APP_STARTED).to_owned(),
+        ));
+        let activation_rx = Arc::new(Mutex::new(activation_rx));
+        let shutdown_signal_rx = Arc::new(Mutex::new(shutdown_signal_rx));
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| loop {
+            smol::Timer::after(UI_TICK).await;
+            let activate_requested = drain_activation_requests(&activation_rx);
+            let quit_requested = drain_signal_requests(&shutdown_signal_rx);
+            if activate_requested {
+                let _ = cx.update_window(window_handle, |_, window, _cx| {
+                    window.activate_window();
+                });
+            }
+            if this
+                .update(cx, |this, cx| {
+                    if activate_requested {
+                        this.push_log_key(LogLevel::Info, i18n::keys::LOG_DUPLICATE_LAUNCH_FOCUS);
+                    }
+                    this.drain_events();
+                    if quit_requested {
+                        this.push_log_key(LogLevel::Info, i18n::keys::LOG_QUIT_SIGNAL_CLEANUP);
+                        this.shutdown();
+                        cx.quit();
+                        return;
+                    }
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            runtime,
+            state,
+            event_rx,
+            event_tx,
+            ble_cmd_tx,
+            shutdown,
+            heart_rate_tx,
+            report_cancel: None,
+            ble_handle: Some(ble_handle),
+            keep_alive_handle: Some(keep_alive_handle),
+            report_handle: None,
+            config_save_handles: Vec::new(),
+            host_input,
+            port_input,
+            path_input,
+            main_scroll_handle: ScrollHandle::new(),
+            main_scrollbar_state: ScrollbarState::default(),
+            device_scroll_handle: ScrollHandle::new(),
+            device_scrollbar_state: ScrollbarState::default(),
+            log_scroll_handle: ScrollHandle::new(),
+            log_scrollbar_state: ScrollbarState::default(),
+            log_should_scroll_to_bottom: true,
+            pending_user_connect_id: None,
+            _subscriptions,
+        }
+    }
+
+    pub(crate) fn drain_events(&mut self) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.apply_event(event);
+        }
+
+        self.recompute_config_state();
+    }
+
+    fn apply_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::BluetoothStateChanged(state) => {
+                let bluetooth_unavailable = matches!(
+                    state,
+                    BluetoothState::Unknown
+                        | BluetoothState::Unavailable
+                        | BluetoothState::PoweredOff
+                        | BluetoothState::Error(_)
+                );
+                self.state.bluetooth = state;
+                if bluetooth_unavailable {
+                    self.pending_user_connect_id = None;
+                    self.pause_report_for_reconnect_key(
+                        i18n::keys::LOG_BLUETOOTH_UNAVAILABLE_PAUSE_REPORT,
+                    );
+                    self.state.devices.clear();
+                    if !matches!(self.state.device, DeviceState::Connected(_)) {
+                        self.state.device = DeviceState::None;
+                    }
+                }
+            }
+            AppEvent::DevicesUpdated(devices) => {
+                self.state.devices = devices;
+                if self.bluetooth_is_available()
+                    && matches!(self.state.device, DeviceState::None | DeviceState::Scanning)
+                {
+                    self.state.device = DeviceState::Scanning;
+                }
+            }
+            AppEvent::DeviceConnecting(device_id) => {
+                if self
+                    .pending_user_connect_id
+                    .as_ref()
+                    .is_some_and(|target_id| target_id != &device_id)
+                {
+                    return;
+                }
+
+                if self.report_is_active() {
+                    self.stop_report_if_running_key(i18n::keys::LOG_SWITCH_DEVICE_STOP_REPORT);
+                }
+                self.state.device = DeviceState::Connecting(device_id);
+                self.state.latest_heart_rate = None;
+                self.state.heart_rate_history.clear();
+                self.heart_rate_tx.send_replace(None);
+            }
+            AppEvent::DeviceConnected(device) => {
+                if self
+                    .pending_user_connect_id
+                    .as_ref()
+                    .is_some_and(|target_id| target_id != &device.id)
+                {
+                    return;
+                }
+
+                self.push_log(
+                    LogLevel::Info,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::LOG_DEVICE_CONNECTED,
+                        &[("device", device.display_name_with_language(self.lang()))],
+                    ),
+                );
+                self.pending_user_connect_id = None;
+                self.state.device = DeviceState::Connected(device);
+                self.try_resume_report_after_reconnect();
+            }
+            AppEvent::DeviceUnsupported { device_id, reason } => {
+                if self
+                    .pending_user_connect_id
+                    .as_ref()
+                    .is_some_and(|target_id| target_id != &device_id)
+                {
+                    return;
+                }
+
+                self.push_log(LogLevel::Error, reason.clone());
+                if self.pending_user_connect_id.as_deref() == Some(device_id.as_str()) {
+                    self.pending_user_connect_id = None;
+                }
+                self.state.device = DeviceState::Unsupported(device_id, reason);
+                self.state.latest_heart_rate = None;
+                self.state.heart_rate_history.clear();
+                self.state.resume_report_after_reconnect = false;
+                self.heart_rate_tx.send_replace(None);
+            }
+            AppEvent::DeviceDisconnected {
+                device_id,
+                reason,
+                recoverable,
+            } => {
+                if let (Some(target_id), Some(disconnected_id)) =
+                    (&self.pending_user_connect_id, &device_id)
+                {
+                    if target_id != disconnected_id
+                        && matches!(&self.state.device, DeviceState::Connecting(current) if current == target_id)
+                    {
+                        return;
+                    }
+                }
+
+                if recoverable {
+                    self.pause_report_for_reconnect_key(
+                        i18n::keys::LOG_DEVICE_DISCONNECTED_PAUSE_REPORT,
+                    );
+                } else {
+                    self.stop_report_if_running_key(
+                        i18n::keys::LOG_DEVICE_DISCONNECTED_STOP_REPORT,
+                    );
+                    self.state.resume_report_after_reconnect = false;
+                }
+                self.push_log(LogLevel::Warn, reason);
+                if self
+                    .pending_user_connect_id
+                    .as_ref()
+                    .is_some_and(|target_id| device_id.as_ref() == Some(target_id))
+                {
+                    self.pending_user_connect_id = None;
+                }
+                self.state.device = DeviceState::Disconnected(device_id);
+                self.state.latest_heart_rate = None;
+                self.state.heart_rate_history.clear();
+                self.heart_rate_tx.send_replace(None);
+            }
+            AppEvent::HeartRateUpdated(snapshot) => {
+                self.state.latest_heart_rate = Some(snapshot.clone());
+                self.push_heart_rate_history(&snapshot);
+                self.heart_rate_tx.send_replace(Some(snapshot));
+                self.try_resume_report_after_reconnect();
+            }
+            AppEvent::LastDeviceSaved {
+                device_id,
+                device_name,
+            } => {
+                self.state.settings.last_device_id = Some(device_id);
+                self.state.settings.last_device_name = device_name;
+            }
+            AppEvent::ReportStarted => {
+                self.state.report = ReportState::Reporting;
+            }
+            AppEvent::ReportSendFailed {
+                error,
+                failed_count,
+            } => {
+                self.push_log(
+                    LogLevel::Warn,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::LOG_OSC_SEND_FAILED,
+                        &[("count", failed_count.to_string()), ("error", error)],
+                    ),
+                );
+            }
+            AppEvent::ReportStopped {
+                reason,
+                failed,
+                recoverable,
+            } => {
+                self.report_cancel = None;
+                self.report_handle = None;
+                if !self.state.shutting_down {
+                    self.send_ble_command_key(
+                        BleCommand::SetScanningEnabled(true),
+                        i18n::keys::LOG_RESUME_BLE_SCAN,
+                    );
+                }
+                if failed {
+                    if recoverable {
+                        self.state.resume_report_after_reconnect = true;
+                    }
+                    self.state.report = ReportState::Failed(reason.clone());
+                    self.push_log(LogLevel::Warn, reason);
+                } else {
+                    self.state.report = ReportState::Idle;
+                    self.push_log(LogLevel::Info, reason);
+                }
+                self.try_resume_report_after_reconnect();
+            }
+            AppEvent::ConfigSaved(settings) => {
+                let saved_draft = DraftSettings::from(&settings);
+                self.state.settings = settings;
+                if self.state.draft_settings == saved_draft {
+                    self.state.draft_settings = saved_draft;
+                    self.state.config = ConfigState::Clean;
+                } else {
+                    self.state.config = ConfigState::Clean;
+                    self.recompute_config_state();
+                }
+                self.push_log_key(LogLevel::Info, i18n::keys::LOG_CONFIG_SAVED);
+                self.try_resume_report_after_reconnect();
+            }
+            AppEvent::ConfigSaveFailed(error) => {
+                self.state.config = ConfigState::Clean;
+                self.recompute_config_state();
+                self.push_log(
+                    LogLevel::Error,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::LOG_CONFIG_SAVE_FAILED,
+                        &[("error", error)],
+                    ),
+                );
+            }
+            AppEvent::LanguageSaved(language) => {
+                if self.state.settings.language == language {
+                    self.push_log(
+                        LogLevel::Info,
+                        i18n::tf(
+                            self.lang(),
+                            i18n::keys::LOG_LANGUAGE_SAVED,
+                            &[("language", language.log_label().to_owned())],
+                        ),
+                    );
+                }
+            }
+            AppEvent::LanguageSaveFailed(error) => {
+                self.push_log(
+                    LogLevel::Error,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::LOG_LANGUAGE_SAVE_FAILED,
+                        &[("error", error)],
+                    ),
+                );
+            }
+            AppEvent::Log(level, message) => {
+                self.push_log(level, message);
+            }
+        }
+    }
+
+    pub(crate) fn recompute_config_state(&mut self) {
+        if matches!(self.state.config, ConfigState::Saving) {
+            return;
+        }
+
+        match self.state.draft_settings.validate(&self.state.settings) {
+            Ok(_) if self.state.draft_settings.differs_from(&self.state.settings) => {
+                self.state.config = ConfigState::Dirty;
+            }
+            Ok(_) => {
+                self.state.config = ConfigState::Clean;
+            }
+            Err(error) => {
+                self.state.config = ConfigState::Invalid(error);
+            }
+        }
+    }
+
+    pub(crate) fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.config = ConfigState::Saving;
+        match self.state.draft_settings.validate(&self.state.settings) {
+            Ok(settings) => {
+                self.sync_inputs_from_draft(window, cx);
+                let events = self.event_tx.clone();
+                let handle = self.runtime.spawn(async move {
+                    let settings_to_save = settings.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        config::save_settings(&settings_to_save)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            send_event_with_timeout(&events, AppEvent::ConfigSaved(settings)).await;
+                        }
+                        Ok(Err(error)) => {
+                            send_event_with_timeout(
+                                &events,
+                                AppEvent::ConfigSaveFailed(error.to_string()),
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            send_event_with_timeout(
+                                &events,
+                                AppEvent::ConfigSaveFailed(i18n::tf(
+                                    settings.language,
+                                    i18n::keys::LOG_CONFIG_SAVE_TASK_FAILED,
+                                    &[("error", error.to_string())],
+                                )),
+                            )
+                            .await;
+                        }
+                    }
+                });
+                self.config_save_handles.push(handle);
+            }
+            Err(error) => {
+                self.state.config = ConfigState::Invalid(error.clone());
+                self.push_log(LogLevel::Error, error);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_config_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.draft_settings = DraftSettings::from(&self.state.settings);
+        self.sync_inputs_from_draft(window, cx);
+        self.state.config = ConfigState::Clean;
+        self.push_log_key(LogLevel::Info, i18n::keys::LOG_CONFIG_CHANGES_CANCELLED);
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.settings.language == language {
+            return;
+        }
+
+        self.state.settings.language = language;
+        window.set_window_title(i18n::t(language, i18n::keys::APP_TITLE));
+        self.push_log(
+            LogLevel::Info,
+            i18n::tf(
+                self.lang(),
+                i18n::keys::LOG_LANGUAGE_CHANGED,
+                &[("language", language.log_label().to_owned())],
+            ),
+        );
+        self.send_ble_command_key(
+            BleCommand::SetLanguage(language),
+            i18n::keys::LOG_SET_LANGUAGE,
+        );
+
+        let events = self.event_tx.clone();
+        let settings = self.state.settings.clone();
+        let handle = self.runtime.spawn(async move {
+            let settings_to_save = settings.clone();
+            match tokio::task::spawn_blocking(move || config::save_settings(&settings_to_save))
+                .await
+            {
+                Ok(Ok(())) => {
+                    send_event_with_timeout(&events, AppEvent::LanguageSaved(language)).await;
+                }
+                Ok(Err(error)) => {
+                    send_event_with_timeout(
+                        &events,
+                        AppEvent::LanguageSaveFailed(error.to_string()),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    send_event_with_timeout(
+                        &events,
+                        AppEvent::LanguageSaveFailed(i18n::tf(
+                            language,
+                            i18n::keys::LOG_LANGUAGE_SAVE_TASK_FAILED,
+                            &[("error", error.to_string())],
+                        )),
+                    )
+                    .await;
+                }
+            }
+        });
+        self.config_save_handles.push(handle);
+        cx.notify();
+    }
+
+    fn sync_inputs_from_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.state.draft_settings.clone();
+        self.host_input.update(cx, |input, cx| {
+            input.set_value(draft.osc_host.clone(), window, cx);
+        });
+        self.port_input.update(cx, |input, cx| {
+            input.set_value(draft.osc_port.clone(), window, cx);
+        });
+        self.path_input.update(cx, |input, cx| {
+            input.set_value(draft.osc_path.clone(), window, cx);
+        });
+    }
+
+    pub(crate) fn start_report(&mut self) {
+        if !self.can_start_report() {
+            return;
+        }
+
+        let Ok(settings) = self.state.draft_settings.validate(&self.state.settings) else {
+            return;
+        };
+
+        let cancel = CancellationToken::new();
+        self.report_cancel = Some(cancel.clone());
+        self.state.resume_report_after_reconnect = false;
+        self.state.report = ReportState::Starting;
+        self.send_ble_command_key(
+            BleCommand::SetScanningEnabled(false),
+            i18n::keys::LOG_STOP_BLE_SCAN,
+        );
+
+        let handle = self.runtime.spawn(osc::run_reporter(
+            settings,
+            self.heart_rate_tx.subscribe(),
+            self.event_tx.clone(),
+            cancel,
+        ));
+        self.report_handle = Some(handle);
+    }
+
+    pub(crate) fn stop_report_if_running(&mut self, reason: &str) {
+        self.state.resume_report_after_reconnect = false;
+        self.cancel_report_if_running(reason);
+    }
+
+    fn pause_report_for_reconnect(&mut self, reason: &str) {
+        if self.report_is_active() {
+            self.state.resume_report_after_reconnect = true;
+        }
+        self.cancel_report_if_running(reason);
+    }
+
+    fn cancel_report_if_running(&mut self, reason: &str) {
+        if let Some(cancel) = self.report_cancel.take() {
+            cancel.cancel();
+            self.state.report = ReportState::Stopping;
+            self.push_log(LogLevel::Info, reason);
+        }
+    }
+
+    fn try_resume_report_after_reconnect(&mut self) {
+        if !self.state.resume_report_after_reconnect {
+            return;
+        }
+
+        if !self.can_start_report() {
+            return;
+        }
+
+        self.push_log_key(
+            LogLevel::Info,
+            i18n::keys::LOG_HEART_RATE_RESTORED_RESUME_REPORT,
+        );
+        self.start_report();
+    }
+
+    fn report_is_active(&self) -> bool {
+        matches!(
+            self.state.report,
+            ReportState::Starting | ReportState::Reporting
+        )
+    }
+
+    pub(crate) fn can_start_report(&self) -> bool {
+        matches!(self.state.config, ConfigState::Clean)
+            && matches!(self.state.device, DeviceState::Connected(_))
+            && matches!(
+                self.state.report,
+                ReportState::Idle | ReportState::Failed(_)
+            )
+            && self
+                .state
+                .latest_heart_rate
+                .as_ref()
+                .is_some_and(HeartRateSnapshot::is_fresh)
+    }
+
+    pub(crate) fn report_locks_ui(&self) -> bool {
+        matches!(
+            self.state.report,
+            ReportState::Starting | ReportState::Reporting | ReportState::Stopping
+        )
+    }
+
+    pub(crate) fn bluetooth_is_available(&self) -> bool {
+        matches!(
+            self.state.bluetooth,
+            BluetoothState::PoweredOn | BluetoothState::Scanning
+        )
+    }
+
+    pub(crate) fn report_button_label(&self) -> &'static str {
+        match self.state.report {
+            ReportState::Starting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_START),
+            ReportState::Reporting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_SEND),
+            ReportState::Stopping => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCELLING),
+            _ if !matches!(self.state.config, ConfigState::Clean) => {
+                i18n::t(self.lang(), i18n::keys::UI_REPORT_SAVE_CONFIG_FIRST)
+            }
+            _ if self
+                .state
+                .latest_heart_rate
+                .as_ref()
+                .is_none_or(|snapshot| !snapshot.is_fresh()) =>
+            {
+                i18n::t(self.lang(), i18n::keys::UI_REPORT_WAIT_HEART_RATE)
+            }
+            _ => i18n::t(self.lang(), i18n::keys::UI_REPORT_SEND),
+        }
+    }
+
+    fn push_heart_rate_history(&mut self, snapshot: &HeartRateSnapshot) {
+        if self.state.heart_rate_history.len() >= HEART_RATE_HISTORY_LIMIT {
+            self.state.heart_rate_history.pop_front();
+        }
+        self.state
+            .heart_rate_history
+            .push_back(HeartRateHistoryPoint {
+                bpm: snapshot.bpm,
+                received_at: snapshot.received_at,
+            });
+    }
+
+    fn shutdown(&mut self) {
+        if self.state.shutting_down {
+            return;
+        }
+        self.state.shutting_down = true;
+        self.stop_report_if_running_key(i18n::keys::LOG_APP_EXITING_STOP_REPORT);
+        self.send_ble_command_key(BleCommand::Shutdown, i18n::keys::LOG_SHUTDOWN_BLE_MANAGER);
+        self.shutdown.cancel();
+        self.push_log_key(LogLevel::Info, i18n::keys::LOG_APP_EXITING);
+        self.wait_for_shutdown_tasks();
+    }
+
+    fn wait_for_shutdown_tasks(&mut self) {
+        let mut handles = Vec::new();
+
+        if let Some(handle) = self.report_handle.take() {
+            handles.push(handle);
+        }
+        if let Some(handle) = self.ble_handle.take() {
+            handles.push(handle);
+        }
+        if let Some(handle) = self.keep_alive_handle.take() {
+            handles.push(handle);
+        }
+        handles.extend(self.config_save_handles.drain(..));
+
+        if handles.is_empty() {
+            return;
+        }
+
+        let abort_handles: Vec<AbortHandle> =
+            handles.iter().map(JoinHandle::abort_handle).collect();
+        let completed = self.runtime.block_on(async move {
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, async move {
+                for handle in handles {
+                    let _ = handle.await;
+                }
+            })
+            .await
+            .is_ok()
+        });
+
+        if !completed {
+            for handle in abort_handles {
+                handle.abort();
+            }
+            self.push_log(
+                LogLevel::Warn,
+                i18n::t(self.lang(), i18n::keys::LOG_SHUTDOWN_TASKS_TIMEOUT),
+            );
+        }
+    }
+
+    pub(crate) fn send_ble_command(&mut self, command: BleCommand, action: &str) {
+        let previous_device = self.state.device.clone();
+        let previous_latest_heart_rate = self.state.latest_heart_rate.clone();
+        let previous_heart_rate_history = self.state.heart_rate_history.clone();
+        let previous_pending_user_connect_id = self.pending_user_connect_id.clone();
+
+        match &command {
+            BleCommand::Connect(device_id) => {
+                if matches!(
+                    &self.state.device,
+                    DeviceState::Connected(device) if device.id == *device_id
+                ) || matches!(
+                    &self.state.device,
+                    DeviceState::Connecting(current_id) if current_id == device_id
+                ) {
+                    return;
+                }
+
+                if self.report_is_active() {
+                    self.stop_report_if_running_key(i18n::keys::LOG_SWITCH_DEVICE_STOP_REPORT);
+                }
+                self.pending_user_connect_id = Some(device_id.clone());
+                self.state.device = DeviceState::Connecting(device_id.clone());
+                self.state.latest_heart_rate = None;
+                self.state.heart_rate_history.clear();
+                self.heart_rate_tx.send_replace(None);
+            }
+            BleCommand::Disconnect => {
+                if let DeviceState::Connected(device) = &self.state.device {
+                    self.state.device = DeviceState::Disconnecting(device.clone());
+                }
+            }
+            BleCommand::SetScanningEnabled(_)
+            | BleCommand::SetLanguage(_)
+            | BleCommand::Shutdown => {}
+        }
+
+        if let Err(error) = self.ble_cmd_tx.try_send(command) {
+            self.state.device = previous_device;
+            self.state.latest_heart_rate = previous_latest_heart_rate.clone();
+            self.state.heart_rate_history = previous_heart_rate_history;
+            self.pending_user_connect_id = previous_pending_user_connect_id;
+            self.heart_rate_tx.send_replace(previous_latest_heart_rate);
+            self.push_log(
+                LogLevel::Warn,
+                i18n::tf(
+                    self.lang(),
+                    i18n::keys::LOG_COMMAND_FAILED,
+                    &[("action", action.to_owned()), ("error", error.to_string())],
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn lang(&self) -> Language {
+        self.state.settings.language
+    }
+
+    fn push_log_key(&mut self, level: LogLevel, key: &str) {
+        self.push_log(level, i18n::t(self.lang(), key));
+    }
+
+    pub(crate) fn send_ble_command_key(&mut self, command: BleCommand, action_key: &str) {
+        self.send_ble_command(command, i18n::t(self.lang(), action_key));
+    }
+
+    pub(crate) fn stop_report_if_running_key(&mut self, reason_key: &str) {
+        let reason = i18n::t(self.lang(), reason_key).to_owned();
+        self.stop_report_if_running(&reason);
+    }
+
+    fn pause_report_for_reconnect_key(&mut self, reason_key: &str) {
+        let reason = i18n::t(self.lang(), reason_key).to_owned();
+        self.pause_report_for_reconnect(&reason);
+    }
+
+    fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        let should_follow = self.log_should_scroll_to_bottom || self.log_is_at_bottom();
+        self.state.logs.push(level, message);
+        if should_follow {
+            self.log_should_scroll_to_bottom = true;
+        }
+    }
+
+    fn log_is_at_bottom(&self) -> bool {
+        let max_offset = self.log_scroll_handle.max_offset();
+        if max_offset.height <= px(1.) {
+            return true;
+        }
+
+        (self.log_scroll_handle.offset().y + max_offset.height).abs() <= px(8.)
+    }
+}
+
+impl Drop for FastHeartApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn send_event_with_timeout(events: &mpsc::Sender<AppEvent>, event: AppEvent) {
+    match events.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            let _ = tokio::time::timeout(EVENT_SEND_TIMEOUT, events.send(event)).await;
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+fn drain_activation_requests(activation_rx: &Mutex<std_mpsc::Receiver<()>>) -> bool {
+    let Ok(activation_rx) = activation_rx.lock() else {
+        return false;
+    };
+
+    let mut requested = false;
+    while activation_rx.try_recv().is_ok() {
+        requested = true;
+    }
+    requested
+}
+
+fn drain_signal_requests(shutdown_signal_rx: &Mutex<std_mpsc::Receiver<()>>) -> bool {
+    let Ok(shutdown_signal_rx) = shutdown_signal_rx.lock() else {
+        return false;
+    };
+
+    let mut requested = false;
+    while shutdown_signal_rx.try_recv().is_ok() {
+        requested = true;
+    }
+    requested
+}
+
+fn subscribe_input(
+    cx: &mut Context<FastHeartApp>,
+    window: &mut Window,
+    input: &Entity<InputState>,
+    apply: impl Fn(&mut FastHeartApp, String) + 'static,
+) -> gpui::Subscription {
+    cx.subscribe_in(input, window, {
+        let input = input.clone();
+        move |this, _, ev: &InputEvent, _window, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = input.read(cx).value().to_string();
+                apply(this, value);
+                this.recompute_config_state();
+                cx.notify();
+            }
+        }
+    })
+}

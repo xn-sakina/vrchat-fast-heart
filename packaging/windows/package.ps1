@@ -1,0 +1,23 @@
+param(
+    [string]$OutputDir = "$PSScriptRoot\..\..\target\release\bundle\windows"
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = Resolve-Path "$PSScriptRoot\..\.."
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$AppDir = Join-Path $OutputDir "VRChat Fast Heart"
+$ExeName = "vrchat-fast-heart.exe"
+
+Push-Location $RootDir
+try {
+    cargo build --release --bin vrchat-fast-heart
+
+    New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
+    Copy-Item -Force -Path (Join-Path $RootDir "target\release\$ExeName") -Destination (Join-Path $AppDir $ExeName)
+
+    Write-Host "Created $AppDir"
+}
+finally {
+    Pop-Location
+}

@@ -1,0 +1,1358 @@
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, img, px, relative, AnyElement, ClickEvent, Context, Entity, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Resource,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+};
+use gpui_component::{
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
+    input::{InputState, TextInput},
+    scroll::Scrollbar,
+    tab::{Tab, TabBar},
+    v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size,
+    StyledExt as _,
+};
+
+use crate::app::{BluetoothState, ConfigState, DeviceState, FastHeartApp, ReportState};
+use crate::ble::BleCommand;
+use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
+use crate::heart_chart::{HeartRateChart, HeartRateChartColors, HEART_RATE_HISTORY_LIMIT};
+use crate::i18n::{self, LANGUAGE_OPTIONS};
+use crate::log_buffer::{LogEntry, LogLevel};
+
+impl FastHeartApp {
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .h(px(52.))
+            .flex_none()
+            .bg(cx.theme().background)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                h_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(88.))
+                    .pr_4()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                img(ImageSource::Resource(Resource::Embedded(
+                                    "app-icon.svg".into(),
+                                )))
+                                .size(px(26.))
+                                .rounded_md()
+                                .overflow_hidden()
+                                .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .line_height(relative(1.2))
+                                    .text_color(cx.theme().foreground)
+                                    .child(i18n::t(
+                                        self.state.settings.language,
+                                        i18n::keys::APP_TITLE,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_language_switcher(cx))
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .bg(cx.theme().muted_foreground.opacity(0.1))
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(i18n::tf(
+                                        self.lang(),
+                                        i18n::keys::UI_VERSION,
+                                        &[("version", env!("CARGO_PKG_VERSION").to_owned())],
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_language_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.state.settings.language;
+        let selected_index = LANGUAGE_OPTIONS
+            .iter()
+            .position(|language| *language == current)
+            .unwrap_or(0);
+
+        TabBar::new("language-select")
+            .segmented()
+            .with_size(Size::Small)
+            .selected_index(selected_index)
+            .with_menu(false)
+            .text_size(px(11.))
+            .font_semibold()
+            .children(
+                LANGUAGE_OPTIONS
+                    .iter()
+                    .map(|language| Tab::new(language.short_label()).min_w(px(38.))),
+            )
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                if let Some(language) = LANGUAGE_OPTIONS.get(*index).copied() {
+                    this.set_language(language, window, cx);
+                }
+            }))
+    }
+
+    fn render_device_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_change_device = !self.report_locks_ui()
+            && !self.state.shutting_down
+            && self.bluetooth_is_available()
+            && !matches!(self.state.device, DeviceState::Disconnecting(_));
+
+        // Disconnect is allowed only when truly connected (not already disconnecting).
+        let can_disconnect =
+            can_change_device && matches!(self.state.device, DeviceState::Connected(_));
+        let is_disconnecting = matches!(self.state.device, DeviceState::Disconnecting(_));
+
+        // The status row combines the colored status block (always present) with
+        // an optional inline "断开 / 正在断开…" button. The row's height is
+        // dictated by the status block (which is taller than the button), so
+        // showing/hiding the button never changes the panel's layout.
+        let status = self.render_device_status_block(cx);
+
+        panel(cx)
+            .h_full()
+            .child(section_heading(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_3()
+                    .child(div().flex_1().min_w(px(0.)).child(status))
+                    .when(can_disconnect, |this| {
+                        this.child(
+                            Button::new("disconnect-device")
+                                .cursor_pointer()
+                                .label(i18n::t(self.lang(), i18n::keys::UI_DISCONNECT))
+                                .primary()
+                                .compact()
+                                .min_w(px(72.))
+                                .on_click(cx.listener(|this, _, _window, _cx| {
+                                    this.send_ble_command_key(
+                                        BleCommand::Disconnect,
+                                        i18n::keys::UI_DISCONNECT,
+                                    );
+                                })),
+                        )
+                    })
+                    .when(is_disconnecting, |this| {
+                        this.child(
+                            Button::new("disconnect-device")
+                                .cursor_pointer()
+                                .label(i18n::t(self.lang(), i18n::keys::UI_DISCONNECTING))
+                                .primary()
+                                .compact()
+                                .min_w(px(96.))
+                                .disabled(true),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::t(self.lang(), i18n::keys::UI_DISCOVERED_DEVICES)),
+            )
+            .child(self.render_device_list(can_change_device, cx))
+    }
+
+    /// Renders the current device / bluetooth connection status with a colored
+    /// indicator and an optional secondary detail line (device id, error, ...).
+    fn render_device_status_block(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bluetooth = &self.state.bluetooth;
+        let device = &self.state.device;
+
+        if let BluetoothState::Error(error) = bluetooth {
+            return status_block(
+                i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_ERROR),
+                cx.theme().red,
+                Some(error.clone()),
+                cx,
+            );
+        }
+
+        if matches!(bluetooth, BluetoothState::Unknown) {
+            return status_block(
+                i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_UNKNOWN),
+                cx.theme().yellow,
+                Some(i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_UNKNOWN_DETAIL).to_owned()),
+                cx,
+            );
+        }
+
+        if matches!(
+            bluetooth,
+            BluetoothState::Unavailable | BluetoothState::PoweredOff
+        ) {
+            return status_block(
+                i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_UNAVAILABLE),
+                cx.theme().yellow,
+                Some(i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_UNAVAILABLE_DETAIL).to_owned()),
+                cx,
+            );
+        }
+
+        match device {
+            DeviceState::None => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_NONE),
+                cx.theme().muted_foreground,
+                Some(i18n::t(self.lang(), i18n::keys::UI_DEVICE_NONE_DETAIL).to_owned()),
+                cx,
+            ),
+            DeviceState::Scanning => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_SCANNING),
+                cx.theme().yellow,
+                Some(i18n::t(self.lang(), i18n::keys::UI_DEVICE_SCANNING_DETAIL).to_owned()),
+                cx,
+            ),
+            DeviceState::Connecting(id) => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_CONNECTING),
+                cx.theme().yellow,
+                Some(id.clone()),
+                cx,
+            ),
+            DeviceState::Connected(device) => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_CONNECTED),
+                cx.theme().green,
+                Some(device.display_name_with_language(self.lang())),
+                cx,
+            ),
+            DeviceState::Disconnecting(device) => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_DISCONNECTING),
+                cx.theme().yellow,
+                Some(device.display_name_with_language(self.lang())),
+                cx,
+            ),
+            DeviceState::Unsupported(id, reason) => {
+                status_block(reason.clone(), cx.theme().red, Some(id.clone()), cx)
+            }
+            DeviceState::Disconnected(Some(id)) => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_DISCONNECTED),
+                cx.theme().yellow,
+                Some(id.clone()),
+                cx,
+            ),
+            DeviceState::Disconnected(None) => status_block(
+                i18n::t(self.lang(), i18n::keys::UI_DEVICE_DISCONNECTED),
+                cx.theme().yellow,
+                None,
+                cx,
+            ),
+        }
+    }
+
+    fn render_device_list(
+        &self,
+        can_change_device: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lock_message = self.device_list_lock_message();
+
+        let mut list = v_flex()
+            .id("device-list-content")
+            .w_full()
+            .min_w(px(0.))
+            .gap_2()
+            .p_1()
+            .pr_1();
+
+        if !self.bluetooth_is_available() {
+            list = list.child(text_block(
+                i18n::t(self.lang(), i18n::keys::UI_BLUETOOTH_UNAVAILABLE_NO_SEARCH),
+                cx.theme().red,
+            ));
+        } else if self.state.devices.is_empty() {
+            list = list.child(text_block(
+                i18n::t(self.lang(), i18n::keys::UI_NO_DEVICES),
+                cx.theme().muted_foreground,
+            ));
+        }
+
+        let hover_bg = cx.theme().secondary;
+        let hover_border = cx.theme().ring;
+        let row_text = cx.theme().foreground;
+        let muted_text = cx.theme().muted_foreground;
+        let list = list.children(self.state.devices.iter().map(|device| {
+            let id = device.id.clone();
+            let name = device.display_name_with_language(self.lang());
+            let id_detail = format_device_id_value(&device.id);
+            let signal = device.rssi;
+            let signal_label = signal.and_then(|rssi| signal_strength_label(rssi, self.lang()));
+            let signal_color = signal.map(|rssi| signal_strength_color(rssi, cx));
+            let row_state = device_row_state(&device.id, &self.state.device);
+            let row_bg = device_row_background(row_state, cx);
+            let row_border = device_row_border(row_state, cx);
+            let row_hover_bg = if matches!(row_state, DeviceRowState::Normal) {
+                hover_bg
+            } else {
+                device_row_hover_background(row_state, cx)
+            };
+            let row_hover_border = if matches!(row_state, DeviceRowState::Normal) {
+                hover_border
+            } else {
+                row_border
+            };
+
+            h_flex()
+                .id(SharedString::from(format!("connect-{id}")))
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(64.))
+                .items_center()
+                .overflow_hidden()
+                .p_2()
+                .gap_2()
+                .bg(row_bg)
+                .border_1()
+                .border_color(row_border)
+                .rounded_md()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(device_name_text(name, row_text).text_sm().font_semibold())
+                        .child(device_id_text(id_detail, muted_text)),
+                )
+                .when_some(signal_label.zip(signal_color), |this, (label, color)| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(color.opacity(0.14))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(label.to_owned()),
+                    )
+                })
+                .when(can_change_device, |this| {
+                    this.cursor_pointer()
+                        .hover(move |st| st.bg(row_hover_bg).border_color(row_hover_border))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, _cx| {
+                            this.send_ble_command_key(
+                                BleCommand::Connect(id.clone()),
+                                i18n::keys::UI_DEVICE_CONNECTING,
+                            );
+                        }))
+                })
+                .when(!can_change_device, |this| this.opacity(0.6))
+        }));
+
+        div()
+            .relative()
+            .h(px(280.))
+            .max_h(px(280.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.5))
+            .rounded_md()
+            .child(
+                div()
+                    .id("device-list-scroll")
+                    .size_full()
+                    .scrollbar_width(px(12.))
+                    .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
+                    .when(can_change_device, |this| {
+                        this.track_scroll(&self.device_scroll_handle)
+                            .overflow_y_scroll()
+                    })
+                    .when(!can_change_device, |this| this.overflow_hidden())
+                    .child(list),
+            )
+            .when(can_change_device, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(Scrollbar::vertical(
+                            &self.device_scrollbar_state,
+                            &self.device_scroll_handle,
+                        )),
+                )
+            })
+            .when_some(lock_message, |this, message| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(cx.theme().background.opacity(0.78))
+                        .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(cx.theme().yellow)
+                                .child(message),
+                        ),
+                )
+            })
+    }
+
+    fn device_list_lock_message(&self) -> Option<&'static str> {
+        if self.state.shutting_down {
+            return Some(i18n::t(self.lang(), i18n::keys::UI_LOCK_EXITING));
+        }
+
+        if matches!(self.state.device, DeviceState::Disconnecting(_)) {
+            return Some(i18n::t(self.lang(), i18n::keys::UI_LOCK_DISCONNECTING));
+        }
+
+        if self.report_locks_ui() {
+            return Some(i18n::t(self.lang(), i18n::keys::UI_LOCK_REPORTING));
+        }
+
+        None
+    }
+
+    fn render_heart_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_fresh = self
+            .state
+            .latest_heart_rate
+            .as_ref()
+            .is_some_and(|s| s.is_fresh())
+            && matches!(self.state.device, DeviceState::Connected(_));
+
+        let (text, color) = match &self.state.latest_heart_rate {
+            Some(snapshot) if is_fresh => (snapshot.bpm.to_string(), cx.theme().red),
+            Some(snapshot) => (snapshot.bpm.to_string(), cx.theme().muted_foreground),
+            None => ("--".to_owned(), cx.theme().muted_foreground),
+        };
+
+        let cancellable = matches!(
+            self.state.report,
+            ReportState::Starting | ReportState::Reporting
+        );
+        let enabled = cancellable || self.can_start_report();
+
+        let (report_label_text, report_color) =
+            report_status_label_with_color(&self.state.report, self.lang(), cx);
+        let report_message = report_message(&self.state.report);
+
+        panel(cx)
+            .h_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(section_heading(
+                        i18n::t(self.lang(), i18n::keys::UI_HEART_RATE),
+                        cx,
+                    ))
+                    .child(status_tag(report_label_text, report_color)),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(140.))
+                    .items_center()
+                    .justify_center()
+                    .py_3()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(44.))
+                                            .font_semibold()
+                                            .line_height(relative(1.0))
+                                            .text_color(color)
+                                            .child(text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .line_height(relative(1.0))
+                                            .text_color(if is_fresh {
+                                                cx.theme().red
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(i18n::t(self.lang(), i18n::keys::UI_BPM)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(18.))
+                                    .text_xs()
+                                    .line_height(relative(1.2))
+                                    .text_color(if report_message.is_some() {
+                                        cx.theme().red
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .child(report_message.unwrap_or_default()),
+                            ),
+                    )
+                    .child(
+                        h_flex().w_full().justify_center().child(
+                            Button::new("report-toggle")
+                                .cursor_pointer()
+                                .label(self.report_button_label())
+                                .primary()
+                                .disabled(!enabled)
+                                .on_click(cx.listener(move |this, _, _window, _cx| {
+                                    if cancellable {
+                                        this.stop_report_if_running_key(
+                                            i18n::keys::REPORT_USER_CANCELLED,
+                                        );
+                                    } else {
+                                        this.start_report();
+                                    }
+                                })),
+                        ),
+                    ),
+            )
+            .child(self.render_heart_rate_graph(cx))
+    }
+
+    fn render_heart_rate_graph(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chart = HeartRateChart::new(
+            self.state.heart_rate_history.iter().cloned().collect(),
+            HeartRateChartColors {
+                line: cx.theme().red,
+                muted: cx.theme().muted_foreground,
+            },
+            self.lang(),
+        );
+
+        v_flex()
+            .w_full()
+            .mt_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(i18n::t(self.lang(), i18n::keys::UI_RECENT_HEART_RATE)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(i18n::tf(
+                                self.lang(),
+                                i18n::keys::UI_POINTS,
+                                &[
+                                    ("current", self.state.heart_rate_history.len().to_string()),
+                                    ("limit", HEART_RATE_HISTORY_LIMIT.to_string()),
+                                ],
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(150.))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(cx.theme().muted.opacity(0.5))
+                    .child(chart),
+            )
+    }
+
+    fn render_config_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config_editable = !self.report_locks_ui() && !self.state.shutting_down;
+        let (config_label, config_color) =
+            config_status_label_with_color(&self.state.config, self.lang(), cx);
+        let config_message = config_error(&self.state.config).or_else(|| {
+            self.report_locks_ui()
+                .then(|| i18n::t(self.lang(), i18n::keys::UI_REPORTING_LOCKS_CONFIG).to_owned())
+        });
+
+        let body = v_flex()
+            .w_full()
+            .flex_1()
+            .justify_center()
+            .pt_1()
+            .gap_3()
+            .child(config_row(
+                i18n::t(self.lang(), i18n::keys::UI_CONFIG_HOST),
+                config_text_input(
+                    &self.host_input,
+                    self.state.draft_settings.osc_host.clone(),
+                    config_editable,
+                    cx,
+                ),
+                cx,
+            ))
+            .child(config_row(
+                i18n::t(self.lang(), i18n::keys::UI_CONFIG_PORT),
+                config_text_input(
+                    &self.port_input,
+                    self.state.draft_settings.osc_port.clone(),
+                    config_editable,
+                    cx,
+                ),
+                cx,
+            ))
+            .child(config_row(
+                i18n::t(self.lang(), i18n::keys::UI_CONFIG_PATH),
+                config_text_input(
+                    &self.path_input,
+                    self.state.draft_settings.osc_path.clone(),
+                    config_editable,
+                    cx,
+                ),
+                cx,
+            ))
+            .child(config_row(
+                i18n::t(self.lang(), i18n::keys::UI_REPORT_INTERVAL),
+                self.render_interval_picker(config_editable, cx),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        Button::new("save-config")
+                            .cursor_pointer()
+                            .label(i18n::t(self.lang(), i18n::keys::UI_SAVE_CONFIG))
+                            .primary()
+                            .disabled(
+                                !config_editable
+                                    || !matches!(self.state.config, ConfigState::Dirty),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_config(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cancel-config")
+                            .cursor_pointer()
+                            .label(i18n::t(self.lang(), i18n::keys::UI_CANCEL_CHANGES))
+                            .disabled(
+                                !config_editable
+                                    || matches!(
+                                        self.state.config,
+                                        ConfigState::Clean | ConfigState::Saving
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_config_changes(window, cx);
+                            })),
+                    ),
+            );
+
+        panel(cx)
+            .h_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(section_heading(
+                        i18n::t(self.lang(), i18n::keys::UI_OSC_CONFIG),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .when_some(config_message, |this, message| {
+                                this.child(config_inline_message(message, &self.state.config, cx))
+                            })
+                            .child(status_tag(config_label, config_color)),
+                    ),
+            )
+            .child(body)
+    }
+
+    /// Compact segmented selector for the small fixed interval set.
+    fn render_interval_picker(&self, editable: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.state.draft_settings.report_interval_secs;
+
+        if !editable {
+            return blur_on_out(
+                h_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1()
+                    .cursor_not_allowed()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .children(
+                        REPORT_INTERVAL_OPTIONS_SECS
+                            .iter()
+                            .map(|secs| readonly_interval_segment(*secs, *secs == current, cx)),
+                    ),
+            )
+            .into_any_element();
+        }
+
+        let group = ButtonGroup::new("interval-select")
+            .compact()
+            .outline()
+            .children(REPORT_INTERVAL_OPTIONS_SECS.iter().map(|secs| {
+                Button::new(("interval-option", *secs))
+                    .label(format!("{secs}s"))
+                    .selected(*secs == current)
+                    .compact()
+                    .min_w(px(48.))
+            }))
+            .on_click(cx.listener(|this, indexes: &Vec<usize>, _window, cx| {
+                if let Some(index) = indexes.first().copied() {
+                    if let Some(secs) = REPORT_INTERVAL_OPTIONS_SECS.get(index) {
+                        this.state.draft_settings.report_interval_secs = *secs;
+                        this.recompute_config_state();
+                        cx.notify();
+                    }
+                }
+            }));
+
+        blur_on_out(group).into_any_element()
+    }
+
+    fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.log_should_scroll_to_bottom {
+            self.log_scroll_handle.scroll_to_bottom();
+            self.log_should_scroll_to_bottom = false;
+        }
+
+        panel(cx)
+            .child(section_heading(
+                i18n::t(self.lang(), i18n::keys::UI_LOGS),
+                cx,
+            ))
+            .child(
+                div()
+                    .relative()
+                    .h(px(240.))
+                    .max_h(px(240.))
+                    .overflow_hidden()
+                    .bg(cx.theme().muted.opacity(0.5))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .child(
+                        div()
+                            .id("log-list-scroll")
+                            .size_full()
+                            .track_scroll(&self.log_scroll_handle)
+                            .overflow_scroll()
+                            .scrollbar_width(px(12.))
+                            .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
+                            .child(
+                                v_flex()
+                                    .id("log-list-content")
+                                    .gap_1()
+                                    .p_3()
+                                    .pr_4()
+                                    .pb_4()
+                                    .min_w(px(820.))
+                                    .children(
+                                        self.state
+                                            .logs
+                                            .iter()
+                                            .map(|entry| render_log_entry(entry, cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(Scrollbar::both(
+                                &self.log_scrollbar_state,
+                                &self.log_scroll_handle,
+                            )),
+                    ),
+            )
+    }
+}
+
+impl Render for FastHeartApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_events();
+
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(self.render_top_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("main-content-scroll")
+                            .size_full()
+                            .track_scroll(&self.main_scroll_handle)
+                            .overflow_y_scroll()
+                            .scrollbar_width(px(12.))
+                            .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(820.))
+                                    .p_4()
+                                    .pb_8()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .grid()
+                                            .grid_cols(2)
+                                            .gap_4()
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .child(self.render_device_panel(cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .child(self.render_heart_panel(cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .child(self.render_config_panel(cx)),
+                                            )
+                                            .child(div().min_w(px(0.)).child(self.render_logs(cx))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(Scrollbar::vertical(
+                                &self.main_scrollbar_state,
+                                &self.main_scroll_handle,
+                            )),
+                    ),
+            )
+    }
+}
+
+fn panel(cx: &mut Context<FastHeartApp>) -> gpui::Div {
+    v_flex()
+        .gap_3()
+        .p_4()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded_lg()
+}
+
+fn section_heading(text: &'static str, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
+    div()
+        .text_base()
+        .font_semibold()
+        .text_color(cx.theme().foreground)
+        .child(text)
+}
+
+/// A two-line status block: colored label first, optional muted detail below.
+fn status_block(
+    label: impl Into<SharedString>,
+    color: Hsla,
+    detail: Option<String>,
+    cx: &mut Context<FastHeartApp>,
+) -> AnyElement {
+    v_flex()
+        .gap_1()
+        .w_full()
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(color)
+                .w_full()
+                .min_w(px(0.))
+                .line_height(relative(1.35))
+                .whitespace_normal()
+                .child(label.into()),
+        )
+        .when_some(detail, |this, detail| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .line_height(relative(1.4))
+                    .whitespace_normal()
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(detail),
+            )
+        })
+        .into_any_element()
+}
+
+/// Wraps an interactive element (text input, select, ...) so that a mouse-down
+/// anywhere outside of it removes window focus, mimicking the way web inputs
+/// lose focus when the user clicks elsewhere.
+fn blur_on_out(el: impl IntoElement) -> impl IntoElement {
+    div()
+        .id("blur-on-out")
+        .w_full()
+        .min_w(px(0.))
+        .on_mouse_down_out(|_, window, _cx| window.blur())
+        .child(el)
+}
+
+fn config_text_input(
+    input: &Entity<InputState>,
+    value: String,
+    editable: bool,
+    cx: &mut Context<FastHeartApp>,
+) -> impl IntoElement {
+    if editable {
+        return blur_on_out(TextInput::new(input).w_full()).into_any_element();
+    }
+
+    blur_on_out(
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .h(px(32.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().input)
+            .bg(cx.theme().muted)
+            .cursor_not_allowed()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(middle_ellipsis(&value, 48)),
+            ),
+    )
+    .into_any_element()
+}
+
+fn text_block(text: impl Into<SharedString>, color: gpui::Hsla) -> gpui::Div {
+    text_block_with_wrap(text, 34, color)
+}
+
+fn text_block_with_wrap(
+    text: impl Into<SharedString>,
+    _max_chars: usize,
+    color: gpui::Hsla,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .text_sm()
+        .line_height(gpui::relative(1.45))
+        .whitespace_normal()
+        .text_color(color)
+        .child(text.into())
+}
+
+fn device_name_text(text: impl Into<SharedString>, color: gpui::Hsla) -> gpui::Div {
+    let text = middle_ellipsis(&text.into(), 36);
+
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .line_height(relative(1.35))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(color)
+        .child(text)
+}
+
+fn device_id_text(value: String, color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .text_xs()
+        .line_height(relative(1.0))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(color)
+        .child(middle_ellipsis(&value, 96))
+}
+
+fn format_device_id_value(id: &str) -> String {
+    id.strip_prefix("PeripheralId(")
+        .and_then(|value| value.strip_suffix(')'))
+        .unwrap_or(id)
+        .trim_matches('"')
+        .to_owned()
+}
+
+fn middle_ellipsis(text: &str, max_chars: usize) -> SharedString {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_owned().into();
+    }
+
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect::<String>().into();
+    }
+
+    let head_len = (max_chars - 1) / 2;
+    let tail_len = max_chars - 1 - head_len;
+    let head = text.chars().take(head_len).collect::<String>();
+    let tail = text
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+    format!("{head}…{tail}").into()
+}
+
+fn signal_strength_label(rssi: i16, language: i18n::Language) -> Option<&'static str> {
+    Some(match rssi {
+        i if i >= -60 => i18n::t(language, i18n::keys::UI_SIGNAL_STRONG),
+        i if i >= -75 => i18n::t(language, i18n::keys::UI_SIGNAL_MEDIUM),
+        i if i >= -90 => i18n::t(language, i18n::keys::UI_SIGNAL_WEAK),
+        _ => i18n::t(language, i18n::keys::UI_SIGNAL_VERY_WEAK),
+    })
+}
+
+fn signal_strength_color(rssi: i16, cx: &mut Context<FastHeartApp>) -> Hsla {
+    match rssi {
+        i if i >= -60 => cx.theme().green,
+        i if i >= -75 => cx.theme().blue,
+        i if i >= -90 => cx.theme().yellow,
+        _ => cx.theme().red,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceRowState {
+    Normal,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+fn device_row_state(device_id: &str, state: &DeviceState) -> DeviceRowState {
+    match state {
+        DeviceState::Connecting(id) if id == device_id => DeviceRowState::Connecting,
+        DeviceState::Connected(device) if device.id == device_id => DeviceRowState::Connected,
+        DeviceState::Unsupported(id, _) if id == device_id => DeviceRowState::Failed,
+        _ => DeviceRowState::Normal,
+    }
+}
+
+fn device_row_background(state: DeviceRowState, cx: &mut Context<FastHeartApp>) -> gpui::Hsla {
+    match state {
+        DeviceRowState::Normal => cx.theme().background,
+        DeviceRowState::Connecting => cx.theme().blue.opacity(0.12),
+        DeviceRowState::Connected => cx.theme().green.opacity(0.12),
+        DeviceRowState::Failed => cx.theme().red.opacity(0.08),
+    }
+}
+
+fn device_row_hover_background(
+    state: DeviceRowState,
+    cx: &mut Context<FastHeartApp>,
+) -> gpui::Hsla {
+    match state {
+        DeviceRowState::Normal => cx.theme().secondary,
+        DeviceRowState::Connecting => cx.theme().blue.opacity(0.18),
+        DeviceRowState::Connected => cx.theme().green.opacity(0.18),
+        DeviceRowState::Failed => cx.theme().red.opacity(0.12),
+    }
+}
+
+fn device_row_border(state: DeviceRowState, cx: &mut Context<FastHeartApp>) -> gpui::Hsla {
+    match state {
+        DeviceRowState::Normal => cx.theme().border,
+        DeviceRowState::Connecting => cx.theme().blue.opacity(0.34),
+        DeviceRowState::Connected => cx.theme().green.opacity(0.34),
+        DeviceRowState::Failed => cx.theme().red.opacity(0.28),
+    }
+}
+
+fn readonly_interval_segment(
+    secs: u64,
+    selected: bool,
+    cx: &mut Context<FastHeartApp>,
+) -> impl IntoElement {
+    div()
+        .min_w(px(48.))
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(if selected {
+            cx.theme().primary.opacity(0.38)
+        } else {
+            cx.theme().border.opacity(0.5)
+        })
+        .bg(if selected {
+            cx.theme().primary.opacity(0.14)
+        } else {
+            cx.theme().muted.opacity(0.58)
+        })
+        .text_size(px(14.))
+        .font_semibold()
+        .line_height(px(18.))
+        .text_color(if selected {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.68)
+        })
+        .child(format!("{secs}s"))
+}
+
+fn config_label(text: &'static str, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
+    div()
+        .w(px(96.))
+        .flex_none()
+        .text_sm()
+        .text_color(cx.theme().foreground)
+        .child(text)
+}
+
+fn config_row(
+    label: &'static str,
+    input: impl IntoElement,
+    cx: &mut Context<FastHeartApp>,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_3()
+        .child(config_label(label, cx))
+        .child(div().flex_1().min_w(px(0.)).child(input))
+}
+
+fn config_inline_message(
+    message: String,
+    state: &ConfigState,
+    cx: &mut Context<FastHeartApp>,
+) -> impl IntoElement {
+    let is_error = matches!(state, ConfigState::Invalid(_));
+
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .text_xs()
+        .line_height(relative(1.0))
+        .text_color(match is_error {
+            true => cx.theme().red,
+            false => cx.theme().yellow,
+        })
+        .truncate()
+        .child(message)
+}
+
+fn render_log_entry(entry: &LogEntry, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
+    let level_color = match entry.level {
+        LogLevel::Info => cx.theme().foreground,
+        LogLevel::Warn => cx.theme().yellow,
+        LogLevel::Error => cx.theme().red,
+    };
+    let success = i18n::is_report_success_message(&entry.message);
+    let message_color = if success {
+        cx.theme().green
+    } else {
+        level_color
+    };
+
+    h_flex()
+        .items_center()
+        .h(px(20.))
+        .overflow_hidden()
+        .gap_1()
+        .text_xs()
+        .line_height(relative(1.0))
+        .child(
+            div()
+                .flex_none()
+                .line_height(relative(1.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("[{}]", entry.local_time)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_semibold()
+                .line_height(relative(1.0))
+                .text_color(level_color)
+                .child(format!("[{}]", entry.level)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .font_semibold()
+                .line_height(relative(1.0))
+                .truncate()
+                .text_color(message_color)
+                .child(entry.message.clone()),
+        )
+}
+
+fn status_tag(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .min_h(px(24.))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(color.opacity(0.1))
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .line_height(relative(1.2))
+                .text_color(color)
+                .child(label.into()),
+        )
+}
+
+fn report_message(state: &ReportState) -> Option<String> {
+    match state {
+        ReportState::Failed(error) => Some(error.clone()),
+        _ => None,
+    }
+}
+
+fn config_error(config: &ConfigState) -> Option<String> {
+    if let ConfigState::Invalid(error) = config {
+        Some(error.clone())
+    } else {
+        None
+    }
+}
+
+fn config_status_label_with_color(
+    state: &ConfigState,
+    language: i18n::Language,
+    cx: &mut Context<FastHeartApp>,
+) -> (SharedString, Hsla) {
+    match state {
+        ConfigState::Clean => (
+            i18n::t(language, i18n::keys::UI_CONFIG_CLEAN).into(),
+            cx.theme().green,
+        ),
+        ConfigState::Dirty => (
+            i18n::t(language, i18n::keys::UI_CONFIG_DIRTY).into(),
+            cx.theme().yellow,
+        ),
+        ConfigState::Saving => (
+            i18n::t(language, i18n::keys::UI_CONFIG_SAVING).into(),
+            cx.theme().blue,
+        ),
+        ConfigState::Invalid(_) => (
+            i18n::t(language, i18n::keys::UI_CONFIG_INVALID).into(),
+            cx.theme().red,
+        ),
+    }
+}
+
+fn report_status_label_with_color(
+    state: &ReportState,
+    language: i18n::Language,
+    cx: &mut Context<FastHeartApp>,
+) -> (SharedString, Hsla) {
+    match state {
+        ReportState::Idle => (
+            i18n::t(language, i18n::keys::UI_REPORT_IDLE).into(),
+            cx.theme().muted_foreground,
+        ),
+        ReportState::Starting => (
+            i18n::t(language, i18n::keys::UI_REPORT_STARTING).into(),
+            cx.theme().yellow,
+        ),
+        ReportState::Reporting => (
+            i18n::t(language, i18n::keys::UI_REPORT_REPORTING).into(),
+            cx.theme().green,
+        ),
+        ReportState::Stopping => (
+            i18n::t(language, i18n::keys::UI_REPORT_STOPPING).into(),
+            cx.theme().yellow,
+        ),
+        ReportState::Failed(_) => (
+            i18n::t(language, i18n::keys::UI_REPORT_FAILED).into(),
+            cx.theme().red,
+        ),
+    }
+}

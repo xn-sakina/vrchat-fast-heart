@@ -1,0 +1,148 @@
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version in x.y.z format, for example: 1.0.0. Do not include v."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ github.event.inputs.version }}
+      APP_NAME: vrchat-fast-heart
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          cache-on-failure: true
+
+      - name: Validate version input
+        shell: pwsh
+        run: |
+          # The workflow input must be a plain x.y.z version without "v".
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$env:VERSION'. Use a value like 1.0.0 without v."
+          }
+
+      - name: Build Windows exe
+        shell: pwsh
+        run: |
+          # Use the repository packaging script so the CI build matches local Windows packaging.
+          ./packaging/windows/package.ps1 -OutputDir "$env:GITHUB_WORKSPACE/target/release/bundle/windows"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item `
+            -Path "target/release/bundle/windows/VRChat Fast Heart/vrchat-fast-heart.exe" `
+            -Destination "dist/${env:APP_NAME}-v${env:VERSION}.exe" `
+            -Force
+
+      - name: Upload Windows release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-asset
+          path: dist/vrchat-fast-heart-v${{ env.VERSION }}.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ github.event.inputs.version }}
+      APP_NAME: vrchat-fast-heart
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+          cache-on-failure: true
+
+      - name: Validate version input
+        shell: bash
+        run: |
+          # The workflow input must be a plain x.y.z version without "v".
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '${VERSION}'. Use a value like 1.0.0 without v." >&2
+            exit 1
+          fi
+
+      - name: Install packaging dependencies
+        shell: bash
+        run: |
+          # rsvg-convert is used by packaging/macos/package_app.sh to generate AppIcon.icns.
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+
+      - name: Build macOS app
+        shell: bash
+        run: |
+          # Build an app bundle with the release version embedded in the bundle name.
+          APP_PATH="${GITHUB_WORKSPACE}/dist/${APP_NAME}-v${VERSION}.app"
+          bash packaging/macos/package_app.sh "${APP_PATH}"
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_PATH}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_PATH}/Contents/Info.plist"
+
+          # GitHub release assets cannot upload directories directly, so preserve the .app in a zip.
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "dist/${APP_NAME}-v${VERSION}.app.zip"
+
+      - name: Upload macOS release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-asset
+          path: dist/vrchat-fast-heart-v${{ env.VERSION }}.app.zip
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-windows
+      - build-macos
+    env:
+      VERSION: ${{ github.event.inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Validate version input
+        shell: bash
+        run: |
+          # Keep release creation guarded even if a future build job changes.
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '${VERSION}'. Use a value like 1.0.0 without v." >&2
+            exit 1
+          fi
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release
+        shell: bash
+        run: |
+          # Create a v-prefixed GitHub release and attach both platform artifacts.
+          gh release create "v${VERSION}" \
+            --target "${GITHUB_SHA}" \
+            --title "v${VERSION}" \
+            --notes "Release v${VERSION}" \
+            "release-assets/vrchat-fast-heart-v${VERSION}.exe" \
+            "release-assets/vrchat-fast-heart-v${VERSION}.app.zip"
