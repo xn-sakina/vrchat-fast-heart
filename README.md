@@ -6,7 +6,7 @@ Lightweight BLE heart rate to OSC for VRChat.
 
 Get the latest build from GitHub Releases:
 
-[Download VRChat Fast Heart](RELEASE_URL_HERE)
+[Download VRChat Fast Heart](https://github.com/xn-sakina/vrchat-fast-heart/releases)
 
 Download the file for your system, open it, pick your heart rate device, and start reporting. No extra setup is needed for the app itself.
 
