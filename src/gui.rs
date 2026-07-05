@@ -120,8 +120,6 @@ impl FastHeartApp {
 
     #[cfg(target_os = "windows")]
     fn render_windows_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_component::IconName;
-
         h_flex()
             .id("windows-window-controls")
             .h_full()
@@ -129,14 +127,14 @@ impl FastHeartApp {
             .flex_none()
             .child(windows_window_control(
                 "window-minimize",
-                IconName::WindowMinimize,
+                "−",
                 WindowControlArea::Min,
                 false,
                 cx,
             ))
             .child(windows_window_control(
                 "window-close",
-                IconName::WindowClose,
+                "×",
                 WindowControlArea::Close,
                 true,
                 cx,
@@ -958,7 +956,7 @@ impl Render for FastHeartApp {
 #[cfg(target_os = "windows")]
 fn windows_window_control(
     id: &'static str,
-    icon: gpui_component::IconName,
+    symbol: &'static str,
     area: WindowControlArea,
     is_close: bool,
     cx: &mut Context<FastHeartApp>,
@@ -985,7 +983,13 @@ fn windows_window_control(
         .text_color(cx.theme().muted_foreground)
         .window_control_area(area)
         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-        .child(gpui_component::Icon::new(icon).with_size(Size::Small))
+        .child(
+            div()
+                .text_size(px(17.))
+                .line_height(relative(1.0))
+                .font_semibold()
+                .child(symbol),
+        )
 }
 
 fn panel(cx: &mut Context<FastHeartApp>) -> gpui::Div {
