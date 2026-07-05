@@ -89,6 +89,7 @@ mod platform {
     use tokio_util::sync::CancellationToken;
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        EXECUTION_STATE,
     };
 
     use crate::app::AppEvent;
@@ -106,7 +107,7 @@ mod platform {
                 let result = SetThreadExecutionState(
                     ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
                 );
-                if result == 0 {
+                if result == EXECUTION_STATE(0) {
                     let _ = events.try_send(AppEvent::Log(
                         LogLevel::Warn,
                         i18n::t(language, i18n::keys::KEEP_ALIVE_WINDOWS_FAILED).to_owned(),

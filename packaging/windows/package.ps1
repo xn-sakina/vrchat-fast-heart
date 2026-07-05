@@ -12,6 +12,9 @@ $ExeName = "vrchat-fast-heart.exe"
 Push-Location $RootDir
 try {
     cargo build --release --bin vrchat-fast-heart
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
 
     New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
     Copy-Item -Force -Path (Join-Path $RootDir "target\release\$ExeName") -Destination (Join-Path $AppDir $ExeName)
