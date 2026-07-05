@@ -1,6 +1,8 @@
-# VRChat Fast Heart
-
-Lightweight BLE heart rate to OSC for VRChat.
+<div align="center">
+  <img src="assets/app-icon.svg" alt="VRChat Fast Heart logo" width="95" height="95">
+  <h1>VRChat Fast Heart</h1>
+  <p>Lightweight BLE heart rate to OSC for VRChat.</p>
+</div>
 
 ## Download
 
