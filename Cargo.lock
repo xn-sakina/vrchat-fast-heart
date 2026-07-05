@@ -6571,6 +6571,7 @@ dependencies = [
  "anyhow",
  "btleplug",
  "chrono",
+ "embed-resource",
  "futures",
  "gpui",
  "gpui-component",

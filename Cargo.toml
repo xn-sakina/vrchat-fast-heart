@@ -36,6 +36,9 @@ uuid = "1"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_System_Power"] }
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [package.metadata.bundle]
 name = "VRChat Fast Heart"
 identifier = "dev.vrchat-fast-heart.app"

@@ -23,6 +23,12 @@ use crate::log_buffer::{LogEntry, LogLevel};
 
 impl FastHeartApp {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title_left_padding = if cfg!(target_os = "windows") {
+            px(12.)
+        } else {
+            px(88.)
+        };
+
         div()
             .w_full()
             .h(px(52.))
@@ -30,18 +36,22 @@ impl FastHeartApp {
             .bg(cx.theme().background)
             .border_b_1()
             .border_color(cx.theme().border)
-            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.window_control_area(WindowControlArea::Drag)
+            })
             .child(
                 h_flex()
                     .size_full()
                     .items_center()
-                    .justify_between()
-                    .pl(px(88.))
-                    .pr_4()
+                    .pl(title_left_padding)
+                    .when(!cfg!(target_os = "windows"), |this| this.pr_4())
                     .child(
                         h_flex()
+                            .h_full()
                             .items_center()
                             .gap_2()
+                            .flex_none()
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 img(ImageSource::Resource(Resource::Embedded(
                                     "app-icon.svg".into(),
@@ -64,29 +74,78 @@ impl FastHeartApp {
                             ),
                     )
                     .child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
                         h_flex()
                             .items_center()
+                            .h_full()
                             .gap_2()
-                            .child(self.render_language_switcher(cx))
+                            .flex_none()
                             .child(
-                                div()
-                                    .h(px(24.))
-                                    .px_2()
-                                    .rounded_md()
-                                    .flex()
+                                h_flex()
                                     .items_center()
-                                    .bg(cx.theme().muted_foreground.opacity(0.1))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(i18n::tf(
-                                        self.lang(),
-                                        i18n::keys::UI_VERSION,
-                                        &[("version", env!("CARGO_PKG_VERSION").to_owned())],
-                                    )),
-                            ),
+                                    .gap_2()
+                                    .child(self.render_language_switcher(cx))
+                                    .child(
+                                        div()
+                                            .h(px(24.))
+                                            .px_2()
+                                            .rounded_md()
+                                            .flex()
+                                            .items_center()
+                                            .bg(cx.theme().muted_foreground.opacity(0.1))
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(i18n::tf(
+                                                self.lang(),
+                                                i18n::keys::UI_VERSION,
+                                                &[(
+                                                    "version",
+                                                    env!("CARGO_PKG_VERSION").to_owned(),
+                                                )],
+                                            )),
+                                    ),
+                            )
+                            .when(cfg!(target_os = "windows"), |this| {
+                                this.child(self.render_windows_window_controls(cx))
+                            }),
                     ),
             )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_windows_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_component::IconName;
+
+        h_flex()
+            .id("windows-window-controls")
+            .h_full()
+            .items_center()
+            .flex_none()
+            .child(windows_window_control(
+                "window-minimize",
+                IconName::WindowMinimize,
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(windows_window_control(
+                "window-close",
+                IconName::WindowClose,
+                WindowControlArea::Close,
+                true,
+                cx,
+            ))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn render_windows_window_controls(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
     }
 
     fn render_language_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -894,6 +953,39 @@ impl Render for FastHeartApp {
                     ),
             )
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_window_control(
+    id: &'static str,
+    icon: gpui_component::IconName,
+    area: WindowControlArea,
+    is_close: bool,
+    cx: &mut Context<FastHeartApp>,
+) -> impl IntoElement {
+    let hover_bg = if is_close {
+        cx.theme().red
+    } else {
+        cx.theme().muted_foreground.opacity(0.12)
+    };
+    let hover_fg = if is_close {
+        cx.theme().background
+    } else {
+        cx.theme().foreground
+    };
+
+    div()
+        .id(id)
+        .h_full()
+        .w(px(46.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .text_color(cx.theme().muted_foreground)
+        .window_control_area(area)
+        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .child(gpui_component::Icon::new(icon).with_size(Size::Small))
 }
 
 fn panel(cx: &mut Context<FastHeartApp>) -> gpui::Div {
