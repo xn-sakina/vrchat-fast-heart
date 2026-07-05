@@ -104,6 +104,11 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_PATH}/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_PATH}/Contents/Info.plist"
 
+          # Ad-hoc sign the app so Gatekeeper does not treat the CI-built bundle as malformed.
+          xattr -cr "${APP_PATH}"
+          codesign --force --deep --sign - --timestamp=none "${APP_PATH}"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+
           # GitHub release assets cannot upload directories directly, so preserve the .app in a zip.
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "dist/${APP_NAME}-v${VERSION}.app.zip"
 
