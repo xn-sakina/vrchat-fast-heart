@@ -41,6 +41,11 @@ jobs:
           if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') {
             throw "Invalid version '$env:VERSION'. Use a value like 1.0.0 without v."
           }
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $cargoVersion = ($metadata.packages | Where-Object name -eq $env:APP_NAME).version
+          if ($env:VERSION -ne $cargoVersion) {
+            throw "Release version '$env:VERSION' does not match Cargo package version '$cargoVersion'."
+          }
 
       - name: Build Windows exe
         shell: pwsh
@@ -83,6 +88,14 @@ jobs:
           # The workflow input must be a plain x.y.z version without "v".
           if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid version '${VERSION}'. Use a value like 1.0.0 without v." >&2
+            exit 1
+          fi
+          cargo_version="$(awk -F '"' '
+            $0 == "[package]" { in_package = 1; next }
+            in_package && /^version = "/ { print $2; exit }
+          ' Cargo.toml)"
+          if [[ "${VERSION}" != "${cargo_version}" ]]; then
+            echo "Release version '${VERSION}' does not match Cargo package version '${cargo_version}'." >&2
             exit 1
           fi
 

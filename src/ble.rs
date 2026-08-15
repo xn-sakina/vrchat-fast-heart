@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{AppEvent, BluetoothState};
-use crate::config::{self, Settings};
+use crate::config::Settings;
 use crate::heart_rate::{parse_heart_rate_measurement, HeartRateSnapshot};
 use crate::i18n::{self, Language};
 use crate::log_buffer::LogLevel;
@@ -344,7 +344,7 @@ impl BleManager {
                     self.try_auto_reconnect(&devices, manager_tx, shutdown)
                         .await;
                 }
-                Ok(None) => return,
+                Ok(None) => (),
                 Err(error) => {
                     let _ = self.events.try_send(AppEvent::Log(
                         LogLevel::Warn,
@@ -1006,52 +1006,20 @@ impl BleManager {
     }
 
     async fn persist_last_device(&mut self, connected: &ConnectedDevice) {
-        let connected_id = connected.id.clone();
-        let connected_name = connected.name.clone();
-        self.settings.last_device_id = Some(connected_id.clone());
-        self.settings.last_device_name = connected_name.clone();
-        let fallback_settings = self.settings.clone();
-        match tokio::task::spawn_blocking(move || {
-            let mut settings = config::load_settings().unwrap_or(fallback_settings);
-            settings.last_device_id = Some(connected_id);
-            settings.last_device_name = connected_name;
-            config::save_settings(&settings)
-        })
-        .await
-        {
-            Ok(Ok(())) => {
-                send_app_event(
-                    &self.events,
-                    AppEvent::LastDeviceSaved {
-                        device_id: connected.id.clone(),
-                        device_name: connected.name.clone(),
-                    },
-                )
-                .await;
-                let _ = self.events.try_send(AppEvent::Log(
-                    LogLevel::Info,
-                    self.t(i18n::keys::BLE_LAST_DEVICE_SAVED).to_owned(),
-                ));
-            }
-            Ok(Err(error)) => {
-                let _ = self.events.try_send(AppEvent::Log(
-                    LogLevel::Warn,
-                    self.tf(
-                        i18n::keys::BLE_LAST_DEVICE_SAVE_FAILED,
-                        &[("error", error.to_string())],
-                    ),
-                ));
-            }
-            Err(error) => {
-                let _ = self.events.try_send(AppEvent::Log(
-                    LogLevel::Warn,
-                    self.tf(
-                        i18n::keys::BLE_LAST_DEVICE_SAVE_TASK_FAILED,
-                        &[("error", error.to_string())],
-                    ),
-                ));
-            }
-        }
+        self.settings.last_device_id = Some(connected.id.clone());
+        self.settings.last_device_name = connected.name.clone();
+        send_app_event(
+            &self.events,
+            AppEvent::LastDeviceSaved {
+                device_id: connected.id.clone(),
+                device_name: connected.name.clone(),
+            },
+        )
+        .await;
+        let _ = self.events.try_send(AppEvent::Log(
+            LogLevel::Info,
+            self.t(i18n::keys::BLE_LAST_DEVICE_SAVED).to_owned(),
+        ));
     }
 
     async fn disconnect_current_key(&mut self, reason_key: &str, recoverable: bool) {

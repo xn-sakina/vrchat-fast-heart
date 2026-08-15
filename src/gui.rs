@@ -14,7 +14,9 @@ use gpui_component::{
     StyledExt as _,
 };
 
-use crate::app::{BluetoothState, ConfigState, DeviceState, FastHeartApp, ReportState};
+use crate::app::{
+    BluetoothState, ConfigState, DeviceState, FastHeartApp, HttpReceiverState, ReportState,
+};
 use crate::ble::BleCommand;
 use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
 use crate::heart_chart::{HeartRateChart, HeartRateChartColors, HEART_RATE_HISTORY_LIMIT};
@@ -515,15 +517,39 @@ impl FastHeartApp {
             None => ("--".to_owned(), cx.theme().muted_foreground),
         };
 
-        let cancellable = matches!(
+        let report_cancellable = matches!(
             self.state.report,
             ReportState::Starting | ReportState::Reporting
         );
-        let enabled = cancellable || self.can_start_report();
+        let report_button_enabled = report_cancellable || self.can_start_report();
 
         let (report_label_text, report_color) =
             report_status_label_with_color(&self.state.report, self.lang(), cx);
-        let report_message = report_message(&self.state.report);
+        let report_message = report_message(&self.state.report).or_else(|| {
+            if let HttpReceiverState::Warning(message) = &self.state.http_receiver {
+                Some(message.clone())
+            } else {
+                None
+            }
+        });
+        let (http_receiver_label, http_receiver_color) = match &self.state.http_receiver {
+            HttpReceiverState::Disabled => (
+                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_DISABLED),
+                cx.theme().muted_foreground,
+            ),
+            HttpReceiverState::Searching => (
+                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_SEARCHING),
+                cx.theme().yellow,
+            ),
+            HttpReceiverState::Connected(_) => (
+                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_CONNECTED),
+                cx.theme().green,
+            ),
+            HttpReceiverState::Warning(_) => (
+                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_WAITING),
+                cx.theme().yellow,
+            ),
+        };
 
         panel(cx)
             .h_full()
@@ -536,7 +562,12 @@ impl FastHeartApp {
                         i18n::t(self.lang(), i18n::keys::UI_HEART_RATE),
                         cx,
                     ))
-                    .child(status_tag(report_label_text, report_color)),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(status_tag(report_label_text, report_color))
+                            .child(status_tag(http_receiver_label, http_receiver_color)),
+                    ),
             )
             .child(
                 v_flex()
@@ -590,22 +621,62 @@ impl FastHeartApp {
                             ),
                     )
                     .child(
-                        h_flex().w_full().justify_center().child(
-                            Button::new("report-toggle")
-                                .cursor_pointer()
-                                .label(self.report_button_label())
-                                .primary()
-                                .disabled(!enabled)
-                                .on_click(cx.listener(move |this, _, _window, _cx| {
-                                    if cancellable {
-                                        this.stop_report_if_running_key(
-                                            i18n::keys::REPORT_USER_CANCELLED,
-                                        );
-                                    } else {
-                                        this.start_report();
-                                    }
-                                })),
-                        ),
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                Button::new("report-toggle")
+                                    .cursor_pointer()
+                                    .label(self.report_button_label())
+                                    .primary()
+                                    .disabled(!report_button_enabled)
+                                    .on_click(cx.listener(move |this, _, _window, _cx| {
+                                        if report_cancellable {
+                                            this.stop_report_if_running_key(
+                                                i18n::keys::REPORT_USER_CANCELLED,
+                                            );
+                                        } else {
+                                            this.start_report();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("osc-enabled-toggle")
+                                    .cursor_pointer()
+                                    .label(i18n::t(
+                                        self.lang(),
+                                        if self.state.settings.osc_enabled {
+                                            i18n::keys::UI_DISABLE_OSC
+                                        } else {
+                                            i18n::keys::UI_ENABLE_OSC
+                                        },
+                                    ))
+                                    .primary()
+                                    .disabled(
+                                        self.state.shutting_down
+                                            || matches!(self.state.report, ReportState::Stopping),
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, _cx| {
+                                        this.toggle_osc_enabled();
+                                    })),
+                            )
+                            .child(
+                                Button::new("http-receiver-enabled-toggle")
+                                    .cursor_pointer()
+                                    .label(i18n::t(
+                                        self.lang(),
+                                        if self.state.settings.http_receiver_enabled {
+                                            i18n::keys::UI_DISABLE_HTTP_RECEIVER
+                                        } else {
+                                            i18n::keys::UI_ENABLE_HTTP_RECEIVER
+                                        },
+                                    ))
+                                    .disabled(self.state.shutting_down)
+                                    .on_click(cx.listener(|this, _, _window, _cx| {
+                                        this.toggle_http_receiver_enabled();
+                                    })),
+                            ),
                     ),
             )
             .child(self.render_heart_rate_graph(cx))

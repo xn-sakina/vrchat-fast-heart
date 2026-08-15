@@ -6,6 +6,7 @@ mod config;
 mod gui;
 mod heart_chart;
 mod heart_rate;
+mod http_reporter;
 mod i18n;
 mod keep_alive;
 mod log_buffer;
@@ -96,10 +97,15 @@ fn main() -> anyhow::Result<()> {
             });
             cx.new(|cx| Root::new(view.into(), window, cx))
         })
-        .expect(i18n::t(
-            i18n::default_language(),
-            i18n::keys::STARTUP_OPEN_WINDOW_FAILED,
-        ));
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}",
+                i18n::t(
+                    i18n::default_language(),
+                    i18n::keys::STARTUP_OPEN_WINDOW_FAILED,
+                )
+            )
+        });
     });
 
     if let Ok(runtime) = Arc::try_unwrap(runtime) {

@@ -16,6 +16,7 @@ use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
+use crate::http_reporter;
 use crate::i18n::{self, Language};
 use crate::keep_alive;
 use crate::log_buffer::{LogBuffer, LogLevel};
@@ -61,6 +62,14 @@ pub enum ReportState {
 }
 
 #[derive(Debug, Clone)]
+pub enum HttpReceiverState {
+    Disabled,
+    Searching,
+    Connected(u16),
+    Warning(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum ConfigState {
     Clean,
     Dirty,
@@ -98,6 +107,15 @@ pub enum AppEvent {
         failed: bool,
         recoverable: bool,
     },
+    HttpReceiverStateChanged {
+        generation: u64,
+        state: HttpReceiverState,
+    },
+    HttpReceiverSendFailed {
+        generation: u64,
+        port: u16,
+        failed_count: u8,
+    },
     ConfigSaved(Settings),
     ConfigSaveFailed(String),
     LanguageSaved(Language),
@@ -105,10 +123,22 @@ pub enum AppEvent {
     Log(LogLevel, String),
 }
 
+enum PersistSuccess {
+    Config(Settings),
+    Language(Language),
+    Silent,
+}
+
+struct PersistRequest {
+    settings: Settings,
+    success: PersistSuccess,
+}
+
 pub struct AppState {
     pub bluetooth: BluetoothState,
     pub device: DeviceState,
     pub report: ReportState,
+    pub http_receiver: HttpReceiverState,
     pub config: ConfigState,
     pub settings: Settings,
     pub draft_settings: DraftSettings,
@@ -147,6 +177,7 @@ impl AppState {
             bluetooth: BluetoothState::Unknown,
             device: DeviceState::None,
             report: ReportState::Idle,
+            http_receiver: HttpReceiverState::Disabled,
             config: ConfigState::Clean,
             settings,
             draft_settings,
@@ -169,10 +200,15 @@ pub struct FastHeartApp {
     shutdown: CancellationToken,
     heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
     report_cancel: Option<CancellationToken>,
+    http_receiver_cancel: Option<CancellationToken>,
+    http_receiver_generation: u64,
     ble_handle: Option<JoinHandle<()>>,
     keep_alive_handle: Option<JoinHandle<()>>,
     report_handle: Option<JoinHandle<()>>,
-    config_save_handles: Vec<JoinHandle<()>>,
+    http_receiver_handle: Option<JoinHandle<()>>,
+    settings_save_tx: Option<mpsc::UnboundedSender<PersistRequest>>,
+    settings_writer_handle: Option<JoinHandle<()>>,
+    retired_task_handles: Vec<JoinHandle<()>>,
     pub(crate) host_input: Entity<InputState>,
     pub(crate) port_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
@@ -196,6 +232,7 @@ impl FastHeartApp {
         shutdown_signal_rx: std_mpsc::Receiver<()>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(512);
+        let (settings_save_tx, settings_save_rx) = mpsc::unbounded_channel();
         let settings = match config::load_settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -211,7 +248,7 @@ impl FastHeartApp {
             }
         };
         window.set_window_title(i18n::t(settings.language, i18n::keys::APP_TITLE));
-        let state = AppState::new(settings.clone());
+        let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let shutdown = CancellationToken::new();
 
@@ -228,6 +265,22 @@ impl FastHeartApp {
             settings.language,
             shutdown.child_token(),
         ));
+        let settings_writer_handle =
+            runtime.spawn(run_settings_writer(settings_save_rx, event_tx.clone()));
+        let (http_receiver_cancel, http_receiver_handle) = if settings.http_receiver_enabled {
+            let cancel = shutdown.child_token();
+            state.http_receiver = HttpReceiverState::Searching;
+            let handle = runtime.spawn(http_reporter::run(
+                1,
+                heart_rate_tx.subscribe(),
+                event_tx.clone(),
+                settings.language,
+                cancel.clone(),
+            ));
+            (Some(cancel), Some(handle))
+        } else {
+            (None, None)
+        };
 
         let host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -303,10 +356,15 @@ impl FastHeartApp {
             shutdown,
             heart_rate_tx,
             report_cancel: None,
+            http_receiver_cancel,
+            http_receiver_generation: u64::from(settings.http_receiver_enabled),
             ble_handle: Some(ble_handle),
             keep_alive_handle: Some(keep_alive_handle),
             report_handle: None,
-            config_save_handles: Vec::new(),
+            http_receiver_handle,
+            settings_save_tx: Some(settings_save_tx),
+            settings_writer_handle: Some(settings_writer_handle),
+            retired_task_handles: Vec::new(),
             host_input,
             port_input,
             path_input,
@@ -467,6 +525,7 @@ impl FastHeartApp {
             } => {
                 self.state.settings.last_device_id = Some(device_id);
                 self.state.settings.last_device_name = device_name;
+                self.persist_live_settings();
             }
             AppEvent::ReportStarted => {
                 self.state.report = ReportState::Reporting;
@@ -509,7 +568,59 @@ impl FastHeartApp {
                 }
                 self.try_resume_report_after_reconnect();
             }
-            AppEvent::ConfigSaved(settings) => {
+            AppEvent::HttpReceiverStateChanged { generation, state } => {
+                if !self.state.settings.http_receiver_enabled
+                    || generation != self.http_receiver_generation
+                {
+                    return;
+                }
+                match &state {
+                    HttpReceiverState::Connected(port) => self.push_log(
+                        LogLevel::Info,
+                        i18n::tf(
+                            self.lang(),
+                            i18n::keys::HTTP_CONNECTED,
+                            &[("port", port.to_string())],
+                        ),
+                    ),
+                    HttpReceiverState::Warning(message) => {
+                        self.push_log(LogLevel::Warn, message.clone())
+                    }
+                    HttpReceiverState::Disabled | HttpReceiverState::Searching => {}
+                }
+                self.state.http_receiver = state;
+            }
+            AppEvent::HttpReceiverSendFailed {
+                generation,
+                port,
+                failed_count,
+            } => {
+                if !self.state.settings.http_receiver_enabled
+                    || generation != self.http_receiver_generation
+                {
+                    return;
+                }
+                self.push_log(
+                    LogLevel::Warn,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::HTTP_SEND_FAILED,
+                        &[
+                            ("port", port.to_string()),
+                            ("count", failed_count.to_string()),
+                        ],
+                    ),
+                );
+            }
+            AppEvent::ConfigSaved(mut settings) => {
+                // Enable switches are persisted independently and can change
+                // while a config write is in flight. Never let an older config
+                // snapshot roll those live choices back.
+                settings.osc_enabled = self.state.settings.osc_enabled;
+                settings.http_receiver_enabled = self.state.settings.http_receiver_enabled;
+                settings.language = self.state.settings.language;
+                settings.last_device_id = self.state.settings.last_device_id.clone();
+                settings.last_device_name = self.state.settings.last_device_name.clone();
                 let saved_draft = DraftSettings::from(&settings);
                 self.state.settings = settings;
                 if self.state.draft_settings == saved_draft {
@@ -585,38 +696,18 @@ impl FastHeartApp {
         match self.state.draft_settings.validate(&self.state.settings) {
             Ok(settings) => {
                 self.sync_inputs_from_draft(window, cx);
-                let events = self.event_tx.clone();
-                let handle = self.runtime.spawn(async move {
-                    let settings_to_save = settings.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        config::save_settings(&settings_to_save)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {
-                            send_event_with_timeout(&events, AppEvent::ConfigSaved(settings)).await;
-                        }
-                        Ok(Err(error)) => {
-                            send_event_with_timeout(
-                                &events,
-                                AppEvent::ConfigSaveFailed(error.to_string()),
-                            )
-                            .await;
-                        }
-                        Err(error) => {
-                            send_event_with_timeout(
-                                &events,
-                                AppEvent::ConfigSaveFailed(i18n::tf(
-                                    settings.language,
-                                    i18n::keys::LOG_CONFIG_SAVE_TASK_FAILED,
-                                    &[("error", error.to_string())],
-                                )),
-                            )
-                            .await;
-                        }
-                    }
-                });
-                self.config_save_handles.push(handle);
+                let request = PersistRequest {
+                    settings: settings.clone(),
+                    success: PersistSuccess::Config(settings),
+                };
+                if self
+                    .settings_save_tx
+                    .as_ref()
+                    .is_none_or(|tx| tx.send(request).is_err())
+                {
+                    self.state.config = ConfigState::Clean;
+                    self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
+                }
             }
             Err(error) => {
                 self.state.config = ConfigState::Invalid(error.clone());
@@ -657,37 +748,16 @@ impl FastHeartApp {
             i18n::keys::LOG_SET_LANGUAGE,
         );
 
-        let events = self.event_tx.clone();
         let settings = self.state.settings.clone();
-        let handle = self.runtime.spawn(async move {
-            let settings_to_save = settings.clone();
-            match tokio::task::spawn_blocking(move || config::save_settings(&settings_to_save))
-                .await
-            {
-                Ok(Ok(())) => {
-                    send_event_with_timeout(&events, AppEvent::LanguageSaved(language)).await;
-                }
-                Ok(Err(error)) => {
-                    send_event_with_timeout(
-                        &events,
-                        AppEvent::LanguageSaveFailed(error.to_string()),
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_event_with_timeout(
-                        &events,
-                        AppEvent::LanguageSaveFailed(i18n::tf(
-                            language,
-                            i18n::keys::LOG_LANGUAGE_SAVE_TASK_FAILED,
-                            &[("error", error.to_string())],
-                        )),
-                    )
-                    .await;
-                }
-            }
-        });
-        self.config_save_handles.push(handle);
+        if self.settings_save_tx.as_ref().is_none_or(|tx| {
+            tx.send(PersistRequest {
+                settings,
+                success: PersistSuccess::Language(language),
+            })
+            .is_err()
+        }) {
+            self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
+        }
         cx.notify();
     }
 
@@ -705,7 +775,7 @@ impl FastHeartApp {
     }
 
     pub(crate) fn start_report(&mut self) {
-        if !self.can_start_report() {
+        if !self.state.settings.osc_enabled || !self.can_start_report() {
             return;
         }
 
@@ -752,7 +822,7 @@ impl FastHeartApp {
     }
 
     fn try_resume_report_after_reconnect(&mut self) {
-        if !self.state.resume_report_after_reconnect {
+        if !self.state.settings.osc_enabled || !self.state.resume_report_after_reconnect {
             return;
         }
 
@@ -775,7 +845,8 @@ impl FastHeartApp {
     }
 
     pub(crate) fn can_start_report(&self) -> bool {
-        matches!(self.state.config, ConfigState::Clean)
+        self.state.settings.osc_enabled
+            && matches!(self.state.config, ConfigState::Clean)
             && matches!(self.state.device, DeviceState::Connected(_))
             && matches!(
                 self.state.report,
@@ -786,6 +857,89 @@ impl FastHeartApp {
                 .latest_heart_rate
                 .as_ref()
                 .is_some_and(HeartRateSnapshot::is_fresh)
+    }
+
+    pub(crate) fn toggle_osc_enabled(&mut self) {
+        let enabled = !self.state.settings.osc_enabled;
+        self.state.settings.osc_enabled = enabled;
+        self.persist_live_settings();
+        if enabled {
+            self.push_log_key(LogLevel::Info, i18n::keys::LOG_OSC_ENABLED);
+        } else {
+            self.state.resume_report_after_reconnect = false;
+            self.stop_report_if_running_key(i18n::keys::LOG_OSC_DISABLED);
+            if !self.report_is_active() {
+                self.state.report = ReportState::Idle;
+            }
+        }
+    }
+
+    pub(crate) fn toggle_http_receiver_enabled(&mut self) {
+        let enabled = !self.state.settings.http_receiver_enabled;
+        self.state.settings.http_receiver_enabled = enabled;
+        self.persist_live_settings();
+        if enabled {
+            self.start_http_receiver_reporter();
+        } else {
+            self.stop_http_receiver_reporter();
+        }
+    }
+
+    fn start_http_receiver_reporter(&mut self) {
+        if self.http_receiver_handle.is_some() || self.state.shutting_down {
+            return;
+        }
+        let cancel = self.shutdown.child_token();
+        self.http_receiver_generation = self.http_receiver_generation.wrapping_add(1);
+        let generation = self.http_receiver_generation;
+        let handle = self.runtime.spawn(http_reporter::run(
+            generation,
+            self.heart_rate_tx.subscribe(),
+            self.event_tx.clone(),
+            self.lang(),
+            cancel.clone(),
+        ));
+        self.http_receiver_cancel = Some(cancel);
+        self.http_receiver_handle = Some(handle);
+        self.state.http_receiver = HttpReceiverState::Searching;
+        self.push_log_key(LogLevel::Info, i18n::keys::HTTP_ENABLED);
+    }
+
+    fn stop_http_receiver_reporter(&mut self) {
+        self.http_receiver_generation = self.http_receiver_generation.wrapping_add(1);
+        if let Some(cancel) = self.http_receiver_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(handle) = self.http_receiver_handle.take() {
+            self.retired_task_handles
+                .retain(|retired| !retired.is_finished());
+            let cleanup = self.runtime.spawn(async move {
+                let abort = handle.abort_handle();
+                if tokio::time::timeout(SHUTDOWN_TIMEOUT, handle)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
+            });
+            self.retired_task_handles.push(cleanup);
+        }
+        self.state.http_receiver = HttpReceiverState::Disabled;
+        self.push_log_key(LogLevel::Info, i18n::keys::HTTP_DISABLED);
+    }
+
+    fn persist_live_settings(&mut self) {
+        let request = PersistRequest {
+            settings: self.state.settings.clone(),
+            success: PersistSuccess::Silent,
+        };
+        if self
+            .settings_save_tx
+            .as_ref()
+            .is_none_or(|tx| tx.send(request).is_err())
+        {
+            self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
+        }
     }
 
     pub(crate) fn report_locks_ui(&self) -> bool {
@@ -807,6 +961,9 @@ impl FastHeartApp {
             ReportState::Starting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_START),
             ReportState::Reporting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_SEND),
             ReportState::Stopping => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCELLING),
+            _ if !self.state.settings.osc_enabled => {
+                i18n::t(self.lang(), i18n::keys::UI_ENABLE_OSC)
+            }
             _ if !matches!(self.state.config, ConfigState::Clean) => {
                 i18n::t(self.lang(), i18n::keys::UI_REPORT_SAVE_CONFIG_FIRST)
             }
@@ -840,8 +997,14 @@ impl FastHeartApp {
         }
         self.state.shutting_down = true;
         self.stop_report_if_running_key(i18n::keys::LOG_APP_EXITING_STOP_REPORT);
+        if let Some(cancel) = self.http_receiver_cancel.take() {
+            cancel.cancel();
+        }
         self.send_ble_command_key(BleCommand::Shutdown, i18n::keys::LOG_SHUTDOWN_BLE_MANAGER);
         self.shutdown.cancel();
+        // Closing the only sender lets the serialized writer drain all queued
+        // settings snapshots and then finish normally.
+        self.settings_save_tx.take();
         self.push_log_key(LogLevel::Info, i18n::keys::LOG_APP_EXITING);
         self.wait_for_shutdown_tasks();
     }
@@ -852,13 +1015,19 @@ impl FastHeartApp {
         if let Some(handle) = self.report_handle.take() {
             handles.push(handle);
         }
+        if let Some(handle) = self.http_receiver_handle.take() {
+            handles.push(handle);
+        }
         if let Some(handle) = self.ble_handle.take() {
             handles.push(handle);
         }
         if let Some(handle) = self.keep_alive_handle.take() {
             handles.push(handle);
         }
-        handles.extend(self.config_save_handles.drain(..));
+        if let Some(handle) = self.settings_writer_handle.take() {
+            handles.push(handle);
+        }
+        handles.append(&mut self.retired_task_handles);
 
         if handles.is_empty() {
             return;
@@ -984,6 +1153,57 @@ impl FastHeartApp {
 impl Drop for FastHeartApp {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+async fn run_settings_writer(
+    mut requests: mpsc::UnboundedReceiver<PersistRequest>,
+    events: mpsc::Sender<AppEvent>,
+) {
+    while let Some(request) = requests.recv().await {
+        let language = request.settings.language;
+        let settings = request.settings.clone();
+        let result = tokio::task::spawn_blocking(move || config::save_settings(&settings)).await;
+        match result {
+            Ok(Ok(())) => match request.success {
+                PersistSuccess::Config(settings) => {
+                    send_event_with_timeout(&events, AppEvent::ConfigSaved(settings)).await;
+                }
+                PersistSuccess::Language(language) => {
+                    send_event_with_timeout(&events, AppEvent::LanguageSaved(language)).await;
+                }
+                PersistSuccess::Silent => {}
+            },
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let event = match request.success {
+                    PersistSuccess::Config(_) => AppEvent::ConfigSaveFailed(message),
+                    PersistSuccess::Language(_) => AppEvent::LanguageSaveFailed(message),
+                    PersistSuccess::Silent => AppEvent::Log(
+                        LogLevel::Error,
+                        i18n::tf(
+                            language,
+                            i18n::keys::LOG_CONFIG_SAVE_FAILED,
+                            &[("error", message)],
+                        ),
+                    ),
+                };
+                send_event_with_timeout(&events, event).await;
+            }
+            Err(error) => {
+                let message = i18n::tf(
+                    language,
+                    i18n::keys::LOG_CONFIG_SAVE_TASK_FAILED,
+                    &[("error", error.to_string())],
+                );
+                let event = match request.success {
+                    PersistSuccess::Config(_) => AppEvent::ConfigSaveFailed(message),
+                    PersistSuccess::Language(_) => AppEvent::LanguageSaveFailed(message),
+                    PersistSuccess::Silent => AppEvent::Log(LogLevel::Error, message),
+                };
+                send_event_with_timeout(&events, event).await;
+            }
+        }
     }
 }
 

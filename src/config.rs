@@ -12,6 +12,10 @@ const SETTINGS_FILE: &str = "settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default = "default_osc_enabled")]
+    pub osc_enabled: bool,
+    #[serde(default, alias = "data_analyzer_enabled")]
+    pub http_receiver_enabled: bool,
     pub osc_host: String,
     pub osc_port: u16,
     pub osc_path: String,
@@ -26,6 +30,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            osc_enabled: default_osc_enabled(),
+            http_receiver_enabled: false,
             osc_host: "127.0.0.1".to_owned(),
             osc_port: 9000,
             osc_path: "/avatar/parameters/HeartRate".to_owned(),
@@ -85,6 +91,8 @@ impl DraftSettings {
         validate_report_interval_secs_with_language(self.report_interval_secs, language)?;
 
         Ok(Settings {
+            osc_enabled: current.osc_enabled,
+            http_receiver_enabled: current.http_receiver_enabled,
             osc_host: host.to_owned(),
             osc_port: port,
             osc_path: path.to_owned(),
@@ -104,6 +112,10 @@ impl DraftSettings {
 }
 
 pub const REPORT_INTERVAL_OPTIONS_SECS: [u64; 4] = [1, 2, 3, 5];
+
+pub fn default_osc_enabled() -> bool {
+    true
+}
 
 pub fn default_report_interval_secs() -> u64 {
     2
@@ -233,4 +245,56 @@ fn atomic_replace(tmp_path: &std::path::Path, path: &std::path::Path) -> io::Res
 #[cfg(not(target_os = "windows"))]
 fn atomic_replace(tmp_path: &std::path::Path, path: &std::path::Path) -> io::Result<()> {
     fs::rename(tmp_path, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DraftSettings, Settings};
+
+    #[test]
+    fn old_settings_keep_osc_available_but_do_not_enable_http_receiver() {
+        let json = r#"{
+            "osc_host":"127.0.0.1",
+            "osc_port":9000,
+            "osc_path":"/avatar/parameters/HeartRate",
+            "report_interval_secs":2,
+            "language":"en",
+            "last_device_id":null,
+            "last_device_name":null
+        }"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(settings.osc_enabled);
+        assert!(!settings.http_receiver_enabled);
+    }
+
+    #[test]
+    fn osc_draft_validation_preserves_independent_switches() {
+        let current = Settings {
+            osc_enabled: false,
+            http_receiver_enabled: true,
+            ..Settings::default()
+        };
+        let validated = DraftSettings::from(&current).validate(&current).unwrap();
+        assert!(!validated.osc_enabled);
+        assert!(validated.http_receiver_enabled);
+    }
+
+    #[test]
+    fn legacy_receiver_key_migrates_to_generic_http_receiver_key() {
+        let json = serde_json::json!({
+            "data_analyzer_enabled": true,
+            "osc_host": "127.0.0.1",
+            "osc_port": 9000,
+            "osc_path": "/avatar/parameters/HeartRate",
+            "report_interval_secs": 2,
+            "language": "en",
+            "last_device_id": null,
+            "last_device_name": null
+        });
+        let settings: Settings = serde_json::from_value(json).unwrap();
+        assert!(settings.http_receiver_enabled);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["http_receiver_enabled"], true);
+        assert!(saved.get("data_analyzer_enabled").is_none());
+    }
 }
