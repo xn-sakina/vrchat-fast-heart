@@ -41,8 +41,6 @@ pub mod keys {
     pub const LOG_DEVICE_DISCONNECTED_PAUSE_REPORT: &str = "log.device_disconnected_pause_report";
     pub const LOG_DEVICE_DISCONNECTED_STOP_REPORT: &str = "log.device_disconnected_stop_report";
     pub const LOG_OSC_SEND_FAILED: &str = "log.osc_send_failed";
-    pub const LOG_OSC_ENABLED: &str = "log.osc_enabled";
-    pub const LOG_OSC_DISABLED: &str = "log.osc_disabled";
     pub const LOG_RESUME_BLE_SCAN: &str = "log.resume_ble_scan";
     pub const LOG_CONFIG_SAVED: &str = "log.config_saved";
     pub const LOG_CONFIG_SAVE_FAILED: &str = "log.config_save_failed";
@@ -125,14 +123,12 @@ pub mod keys {
     pub const UI_REPORT_SAVE_CONFIG_FIRST: &str = "ui.report_save_config_first";
     pub const UI_REPORT_WAIT_HEART_RATE: &str = "ui.report_wait_heart_rate";
     pub const UI_REPORT_SEND: &str = "ui.report_send";
-    pub const UI_ENABLE_OSC: &str = "ui.enable_osc";
-    pub const UI_DISABLE_OSC: &str = "ui.disable_osc";
-    pub const UI_ENABLE_HTTP_RECEIVER: &str = "ui.enable_http_receiver";
-    pub const UI_DISABLE_HTTP_RECEIVER: &str = "ui.disable_http_receiver";
-    pub const UI_HTTP_RECEIVER_DISABLED: &str = "ui.http_receiver_disabled";
-    pub const UI_HTTP_RECEIVER_SEARCHING: &str = "ui.http_receiver_searching";
-    pub const UI_HTTP_RECEIVER_CONNECTED: &str = "ui.http_receiver_connected";
-    pub const UI_HTTP_RECEIVER_WAITING: &str = "ui.http_receiver_waiting";
+    pub const UI_APP_INTEGRATION: &str = "ui.app_integration";
+    pub const UI_APP_INTEGRATION_ENABLE_HINT: &str = "ui.app_integration_enable_hint";
+    pub const UI_APP_INTEGRATION_DISABLE_HINT: &str = "ui.app_integration_disable_hint";
+    pub const UI_APP_INTEGRATION_STATUS_DISABLED: &str = "ui.app_integration_status_disabled";
+    pub const UI_APP_INTEGRATION_STATUS_SEARCHING: &str = "ui.app_integration_status_searching";
+    pub const UI_APP_INTEGRATION_STATUS_CONNECTED: &str = "ui.app_integration_status_connected";
     pub const VALIDATION_OSC_HOST_EMPTY: &str = "validation.osc_host_empty";
     pub const VALIDATION_OSC_PORT_INVALID: &str = "validation.osc_port_invalid";
     pub const VALIDATION_REPORT_INTERVAL_INVALID: &str = "validation.report_interval_invalid";
@@ -281,8 +277,6 @@ fn english_text(key: &str) -> Option<&'static str> {
         }
         keys::LOG_DEVICE_DISCONNECTED_STOP_REPORT => Some("Device disconnected, stopped reporting."),
         keys::LOG_OSC_SEND_FAILED => Some("OSC send failed {count}/10: {error}"),
-        keys::LOG_OSC_ENABLED => Some("OSC reporting enabled."),
-        keys::LOG_OSC_DISABLED => Some("OSC reporting disabled."),
         keys::LOG_RESUME_BLE_SCAN => Some("Resume Bluetooth scan"),
         keys::LOG_CONFIG_SAVED => Some("Config saved."),
         keys::LOG_CONFIG_SAVE_FAILED => Some("Failed to save config: {error}"),
@@ -305,11 +299,11 @@ fn english_text(key: &str) -> Option<&'static str> {
             Some("Some background tasks did not finish before the shutdown timeout; continuing exit.")
         }
         keys::LOG_COMMAND_FAILED => Some("{action} failed: {error}"),
-        keys::HTTP_ENABLED => Some("Local HTTP heart-rate reporting enabled; searching ports 49670-49674."),
-        keys::HTTP_DISABLED => Some("Local HTTP heart-rate reporting disabled."),
-        keys::HTTP_CONNECTED => Some("Connected to a local HTTP heart-rate receiver on port {port}."),
-        keys::HTTP_SEND_FAILED => Some("HTTP heart-rate request to port {port} failed ({count}/3)."),
-        keys::HTTP_WAITING_WARNING => Some("No compatible HTTP heart-rate receiver was found. Keep the receiver open and enabled; discovery will continue."),
+        keys::HTTP_ENABLED => Some("Sharing with local apps enabled; looking for a compatible app on this computer."),
+        keys::HTTP_DISABLED => Some("Sharing with local apps disabled."),
+        keys::HTTP_CONNECTED => Some("Heart rate is being shared with a local app on port {port}."),
+        keys::HTTP_SEND_FAILED => Some("Could not reach the local app on port {port} ({count}/3)."),
+        keys::HTTP_WAITING_WARNING => Some("No compatible local app is ready yet. Start one or enable heart-rate receiving there; searching will continue."),
         keys::STARTUP_SINGLE_INSTANCE_FAILED => Some("failed to acquire single instance guard"),
         keys::STARTUP_RUNTIME_FAILED => Some("failed to start async runtime"),
         keys::STARTUP_OPEN_WINDOW_FAILED => Some("failed to open main window"),
@@ -366,20 +360,28 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::UI_REPORT_REPORTING => Some("Reporting"),
         keys::UI_REPORT_STOPPING => Some("Stopping"),
         keys::UI_REPORT_FAILED => Some("Failed"),
-        keys::UI_REPORT_CANCEL_START => Some("Cancel Start"),
-        keys::UI_REPORT_CANCEL_SEND => Some("Cancel Send"),
-        keys::UI_REPORT_CANCELLING => Some("Canceling..."),
+        keys::UI_REPORT_CANCEL_START => Some("Cancel"),
+        keys::UI_REPORT_CANCEL_SEND => Some("Stop OSC"),
+        keys::UI_REPORT_CANCELLING => Some("Stopping..."),
         keys::UI_REPORT_SAVE_CONFIG_FIRST => Some("Save Config First"),
         keys::UI_REPORT_WAIT_HEART_RATE => Some("Waiting Heart Rate"),
-        keys::UI_REPORT_SEND => Some("Send Heart Rate"),
-        keys::UI_ENABLE_OSC => Some("Enable OSC"),
-        keys::UI_DISABLE_OSC => Some("Disable OSC"),
-        keys::UI_ENABLE_HTTP_RECEIVER => Some("Enable HTTP"),
-        keys::UI_DISABLE_HTTP_RECEIVER => Some("Disable HTTP"),
-        keys::UI_HTTP_RECEIVER_DISABLED => Some("HTTP receiver off"),
-        keys::UI_HTTP_RECEIVER_SEARCHING => Some("HTTP searching"),
-        keys::UI_HTTP_RECEIVER_CONNECTED => Some("HTTP connected"),
-        keys::UI_HTTP_RECEIVER_WAITING => Some("HTTP waiting"),
+        keys::UI_REPORT_SEND => Some("Start OSC"),
+        keys::UI_APP_INTEGRATION => Some("Sync to other apps"),
+        keys::UI_APP_INTEGRATION_ENABLE_HINT => {
+            Some("Turn on heart-rate reporting to other apps.")
+        }
+        keys::UI_APP_INTEGRATION_DISABLE_HINT => {
+            Some("Turn off heart-rate reporting to other apps.")
+        }
+        keys::UI_APP_INTEGRATION_STATUS_DISABLED => {
+            Some("Heart-rate reporting to other apps is off.")
+        }
+        keys::UI_APP_INTEGRATION_STATUS_SEARCHING => {
+            Some("Reporting is on and looking for a compatible receiving app.")
+        }
+        keys::UI_APP_INTEGRATION_STATUS_CONNECTED => {
+            Some("Connected to a receiving app and reporting heart rate on port {port}.")
+        }
 
         keys::VALIDATION_OSC_HOST_EMPTY => Some("OSC host cannot be empty."),
         keys::VALIDATION_OSC_PORT_INVALID => Some("OSC port must be an integer from 1 to 65535."),
@@ -498,8 +500,6 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::LOG_DEVICE_DISCONNECTED_PAUSE_REPORT => Some("设备已断开，已暂停上报，重连后将自动恢复发送。"),
         keys::LOG_DEVICE_DISCONNECTED_STOP_REPORT => Some("设备已断开，已停止上报。"),
         keys::LOG_OSC_SEND_FAILED => Some("OSC 发送失败 {count}/10：{error}"),
-        keys::LOG_OSC_ENABLED => Some("已开启 OSC 上报。"),
-        keys::LOG_OSC_DISABLED => Some("已关闭 OSC 上报。"),
         keys::LOG_RESUME_BLE_SCAN => Some("恢复蓝牙扫描"),
         keys::LOG_CONFIG_SAVED => Some("配置已保存。"),
         keys::LOG_CONFIG_SAVE_FAILED => Some("保存配置失败：{error}"),
@@ -518,11 +518,11 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::LOG_APP_EXITING => Some("正在退出应用。"),
         keys::LOG_SHUTDOWN_TASKS_TIMEOUT => Some("部分后台任务未在退出超时时间内完成，已继续退出。"),
         keys::LOG_COMMAND_FAILED => Some("{action}失败：{error}"),
-        keys::HTTP_ENABLED => Some("已开启本地 HTTP 心率上报，正在搜索端口 49670-49674。"),
-        keys::HTTP_DISABLED => Some("已关闭本地 HTTP 心率上报。"),
-        keys::HTTP_CONNECTED => Some("已通过本地端口 {port} 连接 HTTP 心率接收端。"),
-        keys::HTTP_SEND_FAILED => Some("向 HTTP 心率接收端口 {port} 的请求失败（{count}/3）。"),
-        keys::HTTP_WAITING_WARNING => Some("尚未找到兼容的 HTTP 心率接收端。请保持接收端运行并开启；本软件会继续协商。"),
+        keys::HTTP_ENABLED => Some("已开启本机应用共享，正在查找兼容应用。"),
+        keys::HTTP_DISABLED => Some("已关闭本机应用共享。"),
+        keys::HTTP_CONNECTED => Some("正在通过本地端口 {port} 向本机应用共享心率。"),
+        keys::HTTP_SEND_FAILED => Some("无法连接本地端口 {port} 上的应用（{count}/3）。"),
+        keys::HTTP_WAITING_WARNING => Some("尚无兼容的本机应用准备接收。请启动接收应用或在其中开启心率接收；本软件会继续查找。"),
         keys::STARTUP_SINGLE_INSTANCE_FAILED => Some("获取单实例锁失败"),
         keys::STARTUP_RUNTIME_FAILED => Some("启动异步运行时失败"),
         keys::STARTUP_OPEN_WINDOW_FAILED => Some("打开主窗口失败"),
@@ -577,20 +577,22 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::UI_REPORT_REPORTING => Some("上报中"),
         keys::UI_REPORT_STOPPING => Some("停止中"),
         keys::UI_REPORT_FAILED => Some("失败"),
-        keys::UI_REPORT_CANCEL_START => Some("取消启动"),
-        keys::UI_REPORT_CANCEL_SEND => Some("取消发送"),
-        keys::UI_REPORT_CANCELLING => Some("正在取消..."),
+        keys::UI_REPORT_CANCEL_START => Some("取消"),
+        keys::UI_REPORT_CANCEL_SEND => Some("停止 OSC"),
+        keys::UI_REPORT_CANCELLING => Some("正在停止…"),
         keys::UI_REPORT_SAVE_CONFIG_FIRST => Some("请先保存配置"),
         keys::UI_REPORT_WAIT_HEART_RATE => Some("等待心率"),
-        keys::UI_REPORT_SEND => Some("发送心率"),
-        keys::UI_ENABLE_OSC => Some("开启 OSC"),
-        keys::UI_DISABLE_OSC => Some("关闭 OSC"),
-        keys::UI_ENABLE_HTTP_RECEIVER => Some("开启 HTTP"),
-        keys::UI_DISABLE_HTTP_RECEIVER => Some("关闭 HTTP"),
-        keys::UI_HTTP_RECEIVER_DISABLED => Some("HTTP 接收端未开启"),
-        keys::UI_HTTP_RECEIVER_SEARCHING => Some("HTTP 接收端搜索中"),
-        keys::UI_HTTP_RECEIVER_CONNECTED => Some("HTTP 接收端已连接"),
-        keys::UI_HTTP_RECEIVER_WAITING => Some("HTTP 接收端等待中"),
+        keys::UI_REPORT_SEND => Some("开始 OSC"),
+        keys::UI_APP_INTEGRATION => Some("同步到其他应用"),
+        keys::UI_APP_INTEGRATION_ENABLE_HINT => Some("点击开启向其他应用上报心率。"),
+        keys::UI_APP_INTEGRATION_DISABLE_HINT => Some("点击关闭向其他应用上报心率。"),
+        keys::UI_APP_INTEGRATION_STATUS_DISABLED => Some("当前未开启向其他应用上报心率。"),
+        keys::UI_APP_INTEGRATION_STATUS_SEARCHING => {
+            Some("上报已开启，正在查找可接收心率的应用。")
+        }
+        keys::UI_APP_INTEGRATION_STATUS_CONNECTED => {
+            Some("已连接接收应用，正在上报心率（端口 {port}）。")
+        }
 
         keys::VALIDATION_OSC_HOST_EMPTY => Some("OSC host 不能为空。"),
         keys::VALIDATION_OSC_PORT_INVALID => Some("OSC port 必须是 1 到 65535 的整数。"),

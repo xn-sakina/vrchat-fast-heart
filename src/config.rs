@@ -12,8 +12,6 @@ const SETTINGS_FILE: &str = "settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default = "default_osc_enabled")]
-    pub osc_enabled: bool,
     #[serde(default, alias = "data_analyzer_enabled")]
     pub http_receiver_enabled: bool,
     pub osc_host: String,
@@ -30,7 +28,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            osc_enabled: default_osc_enabled(),
             http_receiver_enabled: false,
             osc_host: "127.0.0.1".to_owned(),
             osc_port: 9000,
@@ -91,7 +88,6 @@ impl DraftSettings {
         validate_report_interval_secs_with_language(self.report_interval_secs, language)?;
 
         Ok(Settings {
-            osc_enabled: current.osc_enabled,
             http_receiver_enabled: current.http_receiver_enabled,
             osc_host: host.to_owned(),
             osc_port: port,
@@ -112,10 +108,6 @@ impl DraftSettings {
 }
 
 pub const REPORT_INTERVAL_OPTIONS_SECS: [u64; 4] = [1, 2, 3, 5];
-
-pub fn default_osc_enabled() -> bool {
-    true
-}
 
 pub fn default_report_interval_secs() -> u64 {
     2
@@ -252,8 +244,9 @@ mod tests {
     use super::{DraftSettings, Settings};
 
     #[test]
-    fn old_settings_keep_osc_available_but_do_not_enable_http_receiver() {
+    fn legacy_osc_switch_is_ignored_and_http_receiver_stays_disabled() {
         let json = r#"{
+            "osc_enabled":false,
             "osc_host":"127.0.0.1",
             "osc_port":9000,
             "osc_path":"/avatar/parameters/HeartRate",
@@ -263,19 +256,16 @@ mod tests {
             "last_device_name":null
         }"#;
         let settings: Settings = serde_json::from_str(json).unwrap();
-        assert!(settings.osc_enabled);
         assert!(!settings.http_receiver_enabled);
     }
 
     #[test]
-    fn osc_draft_validation_preserves_independent_switches() {
+    fn osc_draft_validation_preserves_http_receiver_switch() {
         let current = Settings {
-            osc_enabled: false,
             http_receiver_enabled: true,
             ..Settings::default()
         };
         let validated = DraftSettings::from(&current).validate(&current).unwrap();
-        assert!(!validated.osc_enabled);
         assert!(validated.http_receiver_enabled);
     }
 

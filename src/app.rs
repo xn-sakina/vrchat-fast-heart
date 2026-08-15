@@ -613,10 +613,9 @@ impl FastHeartApp {
                 );
             }
             AppEvent::ConfigSaved(mut settings) => {
-                // Enable switches are persisted independently and can change
+                // Live choices are persisted independently and can change
                 // while a config write is in flight. Never let an older config
                 // snapshot roll those live choices back.
-                settings.osc_enabled = self.state.settings.osc_enabled;
                 settings.http_receiver_enabled = self.state.settings.http_receiver_enabled;
                 settings.language = self.state.settings.language;
                 settings.last_device_id = self.state.settings.last_device_id.clone();
@@ -775,7 +774,7 @@ impl FastHeartApp {
     }
 
     pub(crate) fn start_report(&mut self) {
-        if !self.state.settings.osc_enabled || !self.can_start_report() {
+        if !self.can_start_report() {
             return;
         }
 
@@ -822,7 +821,7 @@ impl FastHeartApp {
     }
 
     fn try_resume_report_after_reconnect(&mut self) {
-        if !self.state.settings.osc_enabled || !self.state.resume_report_after_reconnect {
+        if !self.state.resume_report_after_reconnect {
             return;
         }
 
@@ -845,8 +844,7 @@ impl FastHeartApp {
     }
 
     pub(crate) fn can_start_report(&self) -> bool {
-        self.state.settings.osc_enabled
-            && matches!(self.state.config, ConfigState::Clean)
+        matches!(self.state.config, ConfigState::Clean)
             && matches!(self.state.device, DeviceState::Connected(_))
             && matches!(
                 self.state.report,
@@ -857,21 +855,6 @@ impl FastHeartApp {
                 .latest_heart_rate
                 .as_ref()
                 .is_some_and(HeartRateSnapshot::is_fresh)
-    }
-
-    pub(crate) fn toggle_osc_enabled(&mut self) {
-        let enabled = !self.state.settings.osc_enabled;
-        self.state.settings.osc_enabled = enabled;
-        self.persist_live_settings();
-        if enabled {
-            self.push_log_key(LogLevel::Info, i18n::keys::LOG_OSC_ENABLED);
-        } else {
-            self.state.resume_report_after_reconnect = false;
-            self.stop_report_if_running_key(i18n::keys::LOG_OSC_DISABLED);
-            if !self.report_is_active() {
-                self.state.report = ReportState::Idle;
-            }
-        }
     }
 
     pub(crate) fn toggle_http_receiver_enabled(&mut self) {
@@ -961,9 +944,6 @@ impl FastHeartApp {
             ReportState::Starting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_START),
             ReportState::Reporting => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCEL_SEND),
             ReportState::Stopping => i18n::t(self.lang(), i18n::keys::UI_REPORT_CANCELLING),
-            _ if !self.state.settings.osc_enabled => {
-                i18n::t(self.lang(), i18n::keys::UI_ENABLE_OSC)
-            }
             _ if !matches!(self.state.config, ConfigState::Clean) => {
                 i18n::t(self.lang(), i18n::keys::UI_REPORT_SAVE_CONFIG_FIRST)
             }

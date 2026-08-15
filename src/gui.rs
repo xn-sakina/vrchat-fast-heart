@@ -9,7 +9,9 @@ use gpui_component::{
     h_flex,
     input::{InputState, TextInput},
     scroll::Scrollbar,
+    switch::Switch,
     tab::{Tab, TabBar},
+    tooltip::Tooltip,
     v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size,
     StyledExt as _,
 };
@@ -19,7 +21,7 @@ use crate::app::{
 };
 use crate::ble::BleCommand;
 use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
-use crate::heart_chart::{HeartRateChart, HeartRateChartColors, HEART_RATE_HISTORY_LIMIT};
+use crate::heart_chart::{HeartRateChart, HeartRateChartColors};
 use crate::i18n::{self, LANGUAGE_OPTIONS};
 use crate::log_buffer::{LogEntry, LogLevel};
 
@@ -525,31 +527,7 @@ impl FastHeartApp {
 
         let (report_label_text, report_color) =
             report_status_label_with_color(&self.state.report, self.lang(), cx);
-        let report_message = report_message(&self.state.report).or_else(|| {
-            if let HttpReceiverState::Warning(message) = &self.state.http_receiver {
-                Some(message.clone())
-            } else {
-                None
-            }
-        });
-        let (http_receiver_label, http_receiver_color) = match &self.state.http_receiver {
-            HttpReceiverState::Disabled => (
-                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_DISABLED),
-                cx.theme().muted_foreground,
-            ),
-            HttpReceiverState::Searching => (
-                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_SEARCHING),
-                cx.theme().yellow,
-            ),
-            HttpReceiverState::Connected(_) => (
-                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_CONNECTED),
-                cx.theme().green,
-            ),
-            HttpReceiverState::Warning(_) => (
-                i18n::t(self.lang(), i18n::keys::UI_HTTP_RECEIVER_WAITING),
-                cx.theme().yellow,
-            ),
-        };
+        let report_message = report_message(&self.state.report);
 
         panel(cx)
             .h_full()
@@ -565,8 +543,7 @@ impl FastHeartApp {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(status_tag(report_label_text, report_color))
-                            .child(status_tag(http_receiver_label, http_receiver_color)),
+                            .child(status_tag(report_label_text, report_color)),
                     ),
             )
             .child(
@@ -621,62 +598,22 @@ impl FastHeartApp {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .w_full()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                Button::new("report-toggle")
-                                    .cursor_pointer()
-                                    .label(self.report_button_label())
-                                    .primary()
-                                    .disabled(!report_button_enabled)
-                                    .on_click(cx.listener(move |this, _, _window, _cx| {
-                                        if report_cancellable {
-                                            this.stop_report_if_running_key(
-                                                i18n::keys::REPORT_USER_CANCELLED,
-                                            );
-                                        } else {
-                                            this.start_report();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("osc-enabled-toggle")
-                                    .cursor_pointer()
-                                    .label(i18n::t(
-                                        self.lang(),
-                                        if self.state.settings.osc_enabled {
-                                            i18n::keys::UI_DISABLE_OSC
-                                        } else {
-                                            i18n::keys::UI_ENABLE_OSC
-                                        },
-                                    ))
-                                    .primary()
-                                    .disabled(
-                                        self.state.shutting_down
-                                            || matches!(self.state.report, ReportState::Stopping),
-                                    )
-                                    .on_click(cx.listener(|this, _, _window, _cx| {
-                                        this.toggle_osc_enabled();
-                                    })),
-                            )
-                            .child(
-                                Button::new("http-receiver-enabled-toggle")
-                                    .cursor_pointer()
-                                    .label(i18n::t(
-                                        self.lang(),
-                                        if self.state.settings.http_receiver_enabled {
-                                            i18n::keys::UI_DISABLE_HTTP_RECEIVER
-                                        } else {
-                                            i18n::keys::UI_ENABLE_HTTP_RECEIVER
-                                        },
-                                    ))
-                                    .disabled(self.state.shutting_down)
-                                    .on_click(cx.listener(|this, _, _window, _cx| {
-                                        this.toggle_http_receiver_enabled();
-                                    })),
-                            ),
+                        h_flex().w_full().justify_center().gap_2().child(
+                            Button::new("report-toggle")
+                                .cursor_pointer()
+                                .label(self.report_button_label())
+                                .primary()
+                                .disabled(!report_button_enabled)
+                                .on_click(cx.listener(move |this, _, _window, _cx| {
+                                    if report_cancellable {
+                                        this.stop_report_if_running_key(
+                                            i18n::keys::REPORT_USER_CANCELLED,
+                                        );
+                                    } else {
+                                        this.start_report();
+                                    }
+                                })),
+                        ),
                     ),
             )
             .child(self.render_heart_rate_graph(cx))
@@ -691,6 +628,35 @@ impl FastHeartApp {
             },
             self.lang(),
         );
+        let app_integration_action_hint = i18n::t(
+            self.lang(),
+            if self.state.settings.http_receiver_enabled {
+                i18n::keys::UI_APP_INTEGRATION_DISABLE_HINT
+            } else {
+                i18n::keys::UI_APP_INTEGRATION_ENABLE_HINT
+            },
+        );
+        let (app_integration_status_color, app_integration_status_hint) =
+            match &self.state.http_receiver {
+                HttpReceiverState::Disabled => (
+                    cx.theme().muted_foreground,
+                    i18n::t(self.lang(), i18n::keys::UI_APP_INTEGRATION_STATUS_DISABLED).to_owned(),
+                ),
+                HttpReceiverState::Searching => (
+                    cx.theme().yellow,
+                    i18n::t(self.lang(), i18n::keys::UI_APP_INTEGRATION_STATUS_SEARCHING)
+                        .to_owned(),
+                ),
+                HttpReceiverState::Connected(port) => (
+                    cx.theme().green,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::UI_APP_INTEGRATION_STATUS_CONNECTED,
+                        &[("port", port.to_string())],
+                    ),
+                ),
+                HttpReceiverState::Warning(message) => (cx.theme().yellow, message.clone()),
+            };
 
         v_flex()
             .w_full()
@@ -709,17 +675,43 @@ impl FastHeartApp {
                             .child(i18n::t(self.lang(), i18n::keys::UI_RECENT_HEART_RATE)),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(i18n::tf(
-                                self.lang(),
-                                i18n::keys::UI_POINTS,
-                                &[
-                                    ("current", self.state.heart_rate_history.len().to_string()),
-                                    ("limit", HEART_RATE_HISTORY_LIMIT.to_string()),
-                                ],
-                            )),
+                        h_flex().items_center().child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Switch::new("http-receiver-enabled-toggle")
+                                        .small()
+                                        .checked(self.state.settings.http_receiver_enabled)
+                                        .label(i18n::t(self.lang(), i18n::keys::UI_APP_INTEGRATION))
+                                        .disabled(self.state.shutting_down)
+                                        .tooltip(app_integration_action_hint)
+                                        .on_click(cx.listener(
+                                            |this, _checked: &bool, _window, _cx| {
+                                                this.toggle_http_receiver_enabled();
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("http-receiver-status-dot")
+                                        .size(px(16.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(app_integration_status_hint.clone())
+                                                .build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(app_integration_status_color),
+                                        ),
+                                ),
+                        ),
                     ),
             )
             .child(
