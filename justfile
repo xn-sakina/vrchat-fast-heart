@@ -13,3 +13,6 @@ build:
 # Bump patch/minor/major, or set an explicit X.Y.Z version.
 up-version part="patch":
     bash scripts/up-version.sh "{{part}}"
+
+macos:
+    ./packaging/macos/package_app.sh
