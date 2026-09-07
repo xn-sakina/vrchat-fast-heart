@@ -1,8 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, px, relative, AnyElement, ClickEvent, Context, Entity, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Resource,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    div, img, px, relative, AnyElement, ClickEvent, Context, Entity, Focusable as _, Hsla,
+    ImageSource, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    Resource, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -12,12 +13,13 @@ use gpui_component::{
     switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
-    v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size,
-    StyledExt as _,
+    v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, IconName, Selectable as _,
+    Sizable as _, Size, StyledExt as _,
 };
 
 use crate::app::{
-    BluetoothState, ConfigState, DeviceState, FastHeartApp, HttpReceiverState, ReportState,
+    BatchOscFeedback, BluetoothState, ConfigState, DeviceState, FastHeartApp, HttpReceiverState,
+    ReportState,
 };
 use crate::ble::BleCommand;
 use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
@@ -832,10 +834,154 @@ impl FastHeartApp {
                             .when_some(config_message, |this, message| {
                                 this.child(config_inline_message(message, &self.state.config, cx))
                             })
+                            .child(
+                                Button::new("batch-osc-parameters")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::SquareTerminal)
+                                    .tooltip(i18n::t(self.lang(), i18n::keys::UI_BATCH_OSC_HINT))
+                                    .disabled(self.state.shutting_down)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_batch_osc_modal(window, cx);
+                                    })),
+                            )
                             .child(status_tag(config_label, config_color)),
                     ),
             )
             .child(body)
+    }
+
+    fn open_batch_osc_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_osc_debug_mode();
+        self.batch_osc_feedback = None;
+        let view = cx.entity().clone();
+        let input = self.batch_osc_input.clone();
+
+        window.open_modal(cx, move |modal, _, cx| {
+            let (language, feedback, target, sending) = {
+                let app = view.read(cx);
+                (
+                    app.lang(),
+                    app.batch_osc_feedback.clone(),
+                    format!(
+                        "{}:{}",
+                        app.state.settings.osc_host, app.state.settings.osc_port
+                    ),
+                    app.batch_osc_sending,
+                )
+            };
+            let feedback = feedback.map(|feedback| match feedback {
+                BatchOscFeedback::Sending => (
+                    i18n::t(language, i18n::keys::UI_BATCH_OSC_SENDING).to_owned(),
+                    cx.theme().yellow,
+                ),
+                BatchOscFeedback::Success(count) => (
+                    i18n::tf(
+                        language,
+                        i18n::keys::UI_BATCH_OSC_SUCCESS,
+                        &[("count", count.to_string())],
+                    ),
+                    cx.theme().green,
+                ),
+                BatchOscFeedback::Error(error) => (error, cx.theme().red),
+            });
+            let footer_view = view.clone();
+            let footer_input = input.clone();
+            let close_view = view.clone();
+            let modal_close_view = view.clone();
+            let monospace_font = if cfg!(target_os = "windows") {
+                "Consolas"
+            } else {
+                "Menlo"
+            };
+
+            modal
+                .title(i18n::t(language, i18n::keys::UI_BATCH_OSC_TITLE))
+                .width(px(620.))
+                .h(px(520.))
+                .child(
+                    v_flex()
+                        // Modal's scroll container wraps its content in an auto-height div,
+                        // so a percentage height alone collapses to the content height.
+                        // Give this fixed-height modal a definite body height, then let the
+                        // editor consume the remaining space below the description.
+                        .h(px(388.))
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::tf(
+                                    language,
+                                    i18n::keys::UI_BATCH_OSC_DESCRIPTION,
+                                    &[("target", target)],
+                                )),
+                        )
+                        .child(
+                            div().w_full().flex_1().min_h(px(0.)).child(
+                                TextInput::new(&input)
+                                    // TextInput has a dedicated multi-line height API;
+                                    // generic size_full is overridden by its internal
+                                    // multi-line layout.
+                                    .h_full()
+                                    .w_full()
+                                    .text_xs()
+                                    .font_family(monospace_font),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .h(px(20.))
+                                .text_sm()
+                                .when_some(feedback, |this, (message, color)| {
+                                    this.text_color(color).child(message)
+                                }),
+                        ),
+                )
+                .footer(move |_, _, _, _| {
+                    let submit_view = footer_view.clone();
+                    let submit_input = footer_input.clone();
+                    let close_view = close_view.clone();
+                    vec![
+                        Button::new("close-osc-debug")
+                            .label(i18n::t(language, i18n::keys::UI_BATCH_OSC_CLOSE))
+                            .on_click(move |_, window, cx| {
+                                close_view.update(cx, |app, _| app.leave_osc_debug_mode());
+                                window.close_modal(cx);
+                            }),
+                        Button::new("send-osc-debug")
+                            .primary()
+                            .label(i18n::t(language, i18n::keys::UI_BATCH_OSC_SEND))
+                            .disabled(sending)
+                            .on_click(move |_, _, cx| {
+                                let json = submit_input.read(cx).value().to_string();
+                                let language = submit_view.read(cx).lang();
+                                match crate::osc::parse_parameter_batch(&json, language) {
+                                    Ok(parameters) => {
+                                        submit_view.update(cx, |app, cx| {
+                                            app.send_osc_parameter_batch(parameters);
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(error) => {
+                                        submit_view.update(cx, |app, cx| {
+                                            app.batch_osc_feedback =
+                                                Some(BatchOscFeedback::Error(error));
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }),
+                    ]
+                })
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, cx| {
+                    modal_close_view.update(cx, |app, _| app.leave_osc_debug_mode());
+                })
+        });
+
+        self.batch_osc_input.focus_handle(cx).focus(window);
     }
 
     /// Compact segmented selector for the small fixed interval set.

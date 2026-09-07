@@ -17,6 +17,8 @@ pub struct Settings {
     pub osc_host: String,
     pub osc_port: u16,
     pub osc_path: String,
+    #[serde(default = "default_debug_osc_json")]
+    pub debug_osc_json: String,
     #[serde(default = "default_report_interval_secs")]
     pub report_interval_secs: u64,
     #[serde(default = "default_language")]
@@ -32,6 +34,7 @@ impl Default for Settings {
             osc_host: "127.0.0.1".to_owned(),
             osc_port: 9000,
             osc_path: "/avatar/parameters/HeartRate".to_owned(),
+            debug_osc_json: default_debug_osc_json(),
             report_interval_secs: default_report_interval_secs(),
             language: default_language(),
             last_device_id: None,
@@ -92,6 +95,7 @@ impl DraftSettings {
             osc_host: host.to_owned(),
             osc_port: port,
             osc_path: path.to_owned(),
+            debug_osc_json: current.debug_osc_json.clone(),
             report_interval_secs: self.report_interval_secs,
             language: current.language,
             last_device_id: current.last_device_id.clone(),
@@ -111,6 +115,11 @@ pub const REPORT_INTERVAL_OPTIONS_SECS: [u64; 4] = [1, 2, 3, 5];
 
 pub fn default_report_interval_secs() -> u64 {
     2
+}
+
+pub fn default_debug_osc_json() -> String {
+    "{\n  \"/avatar/parameters/LipSync_Enhanced\": true,\n  \"/avatar/parameters/EyeLook_Smoothing\": false\n}"
+        .to_owned()
 }
 
 pub fn validate_report_interval_secs_with_language(
@@ -286,5 +295,21 @@ mod tests {
         let saved = serde_json::to_value(settings).unwrap();
         assert_eq!(saved["http_receiver_enabled"], true);
         assert!(saved.get("data_analyzer_enabled").is_none());
+    }
+
+    #[test]
+    fn older_config_gets_default_debug_osc_json() {
+        let json = r#"{
+            "osc_host":"127.0.0.1",
+            "osc_port":9000,
+            "osc_path":"/avatar/parameters/HeartRate",
+            "report_interval_secs":2,
+            "language":"en",
+            "last_device_id":null,
+            "last_device_name":null
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(settings.debug_osc_json.contains("LipSync_Enhanced"));
     }
 }

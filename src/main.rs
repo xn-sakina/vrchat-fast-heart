@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use gpui::{
-    point, px, size, AppContext as _, Application, AssetSource, SharedString, TitlebarOptions,
+    div, point, px, size, AppContext as _, Application, AssetSource, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use gpui_component::{scroll::ScrollbarShow, Root, Theme, ThemeMode};
@@ -28,6 +29,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app-icon.svg");
+const DEBUG_ICON_SVG: &[u8] = include_bytes!("../assets/icons/square-terminal.svg");
 
 struct AppAssets;
 
@@ -35,16 +37,36 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
             "app-icon.svg" => Some(Cow::Borrowed(APP_ICON_SVG)),
+            "icons/square-terminal.svg" => Some(Cow::Borrowed(DEBUG_ICON_SVG)),
             _ => None,
         })
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(if path.is_empty() {
-            vec![SharedString::from("app-icon.svg")]
+            vec![
+                SharedString::from("app-icon.svg"),
+                SharedString::from("icons/square-terminal.svg"),
+            ]
         } else {
             Vec::new()
         })
+    }
+}
+
+struct AppRoot {
+    view: Entity<app::FastHeartApp>,
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal_layer = Root::render_modal_layer(window, cx);
+
+        div()
+            .relative()
+            .size_full()
+            .child(self.view.clone())
+            .children(modal_layer)
     }
 }
 
@@ -95,7 +117,8 @@ fn main() -> anyhow::Result<()> {
             let view = cx.new(|cx| {
                 app::FastHeartApp::new(window, cx, runtime, activation_rx, shutdown_signal_rx)
             });
-            cx.new(|cx| Root::new(view.into(), window, cx))
+            let app_root = cx.new(|_| AppRoot { view });
+            cx.new(|cx| Root::new(app_root.into(), window, cx))
         })
         .unwrap_or_else(|error| {
             panic!(

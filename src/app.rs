@@ -23,6 +23,7 @@ use crate::log_buffer::{LogBuffer, LogLevel};
 use crate::osc;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const BATCH_OSC_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// UI refresh tick. Kept at 60 fps so the heart-rate chart's value transition
 /// animation stays smooth; the cost is a small constant redraw while the
 /// window is open, which is acceptable for this kind of utility.
@@ -78,6 +79,13 @@ pub enum ConfigState {
 }
 
 #[derive(Debug, Clone)]
+pub enum BatchOscFeedback {
+    Sending,
+    Success(usize),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum AppEvent {
     BluetoothStateChanged(BluetoothState),
     DevicesUpdated(Vec<DiscoveredDevice>),
@@ -120,6 +128,11 @@ pub enum AppEvent {
     ConfigSaveFailed(String),
     LanguageSaved(Language),
     LanguageSaveFailed(String),
+    OscBatchSent {
+        count: usize,
+        target: String,
+    },
+    OscBatchSendFailed(String),
     Log(LogLevel, String),
 }
 
@@ -199,6 +212,7 @@ pub struct FastHeartApp {
     ble_cmd_tx: mpsc::Sender<BleCommand>,
     shutdown: CancellationToken,
     heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
+    osc_debug_tx: watch::Sender<bool>,
     report_cancel: Option<CancellationToken>,
     http_receiver_cancel: Option<CancellationToken>,
     http_receiver_generation: u64,
@@ -212,6 +226,9 @@ pub struct FastHeartApp {
     pub(crate) host_input: Entity<InputState>,
     pub(crate) port_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
+    pub(crate) batch_osc_input: Entity<InputState>,
+    pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
+    pub(crate) batch_osc_sending: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
     pub(crate) main_scrollbar_state: ScrollbarState,
     pub(crate) device_scroll_handle: ScrollHandle,
@@ -250,6 +267,7 @@ impl FastHeartApp {
         window.set_window_title(i18n::t(settings.language, i18n::keys::APP_TITLE));
         let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
+        let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
         let shutdown = CancellationToken::new();
 
         let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel(32);
@@ -297,7 +315,15 @@ impl FastHeartApp {
                 .placeholder("/avatar/parameters/HeartRate")
                 .default_value(settings.osc_path.clone())
         });
-        let _subscriptions = vec![
+        let batch_osc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line()
+                .rows(9)
+                .soft_wrap(false)
+                .placeholder("{\n  \"/avatar/parameters/Example\": true\n}")
+                .default_value(settings.debug_osc_json.clone())
+        });
+        let mut _subscriptions = vec![
             subscribe_input(cx, window, &host_input, |this, value| {
                 this.state.draft_settings.osc_host = value;
             }),
@@ -308,6 +334,19 @@ impl FastHeartApp {
                 this.state.draft_settings.osc_path = value;
             }),
         ];
+        let subscribed_batch_osc_input = batch_osc_input.clone();
+        _subscriptions.push(cx.subscribe_in(&batch_osc_input, window, {
+            move |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.state.settings.debug_osc_json =
+                        subscribed_batch_osc_input.read(cx).value().to_string();
+                    if !this.batch_osc_sending {
+                        this.batch_osc_feedback = None;
+                    }
+                    cx.notify();
+                }
+            }
+        }));
 
         let _ = event_tx.try_send(AppEvent::Log(
             LogLevel::Info,
@@ -355,6 +394,7 @@ impl FastHeartApp {
             ble_cmd_tx,
             shutdown,
             heart_rate_tx,
+            osc_debug_tx,
             report_cancel: None,
             http_receiver_cancel,
             http_receiver_generation: u64::from(settings.http_receiver_enabled),
@@ -368,6 +408,9 @@ impl FastHeartApp {
             host_input,
             port_input,
             path_input,
+            batch_osc_input,
+            batch_osc_feedback: None,
+            batch_osc_sending: false,
             main_scroll_handle: ScrollHandle::new(),
             main_scrollbar_state: ScrollbarState::default(),
             device_scroll_handle: ScrollHandle::new(),
@@ -620,6 +663,7 @@ impl FastHeartApp {
                 settings.language = self.state.settings.language;
                 settings.last_device_id = self.state.settings.last_device_id.clone();
                 settings.last_device_name = self.state.settings.last_device_name.clone();
+                settings.debug_osc_json = self.state.settings.debug_osc_json.clone();
                 let saved_draft = DraftSettings::from(&settings);
                 self.state.settings = settings;
                 if self.state.draft_settings == saved_draft {
@@ -665,6 +709,28 @@ impl FastHeartApp {
                         &[("error", error)],
                     ),
                 );
+            }
+            AppEvent::OscBatchSent { count, target } => {
+                self.batch_osc_sending = false;
+                self.batch_osc_feedback = Some(BatchOscFeedback::Success(count));
+                self.push_log(
+                    LogLevel::Info,
+                    i18n::tf(
+                        self.lang(),
+                        i18n::keys::BATCH_OSC_SENT,
+                        &[("count", count.to_string()), ("target", target)],
+                    ),
+                );
+            }
+            AppEvent::OscBatchSendFailed(error) => {
+                self.batch_osc_sending = false;
+                let message = i18n::tf(
+                    self.lang(),
+                    i18n::keys::BATCH_OSC_SEND_FAILED,
+                    &[("error", error)],
+                );
+                self.batch_osc_feedback = Some(BatchOscFeedback::Error(message.clone()));
+                self.push_log(LogLevel::Error, message);
             }
             AppEvent::Log(level, message) => {
                 self.push_log(level, message);
@@ -794,10 +860,52 @@ impl FastHeartApp {
         let handle = self.runtime.spawn(osc::run_reporter(
             settings,
             self.heart_rate_tx.subscribe(),
+            self.osc_debug_tx.subscribe(),
             self.event_tx.clone(),
             cancel,
         ));
         self.report_handle = Some(handle);
+    }
+
+    pub(crate) fn send_osc_parameter_batch(&mut self, parameters: Vec<osc::OscParameter>) {
+        if self.state.shutting_down || self.batch_osc_sending {
+            return;
+        }
+
+        self.batch_osc_sending = true;
+        self.batch_osc_feedback = Some(BatchOscFeedback::Sending);
+        self.persist_live_settings();
+        let host = self.state.settings.osc_host.clone();
+        let port = self.state.settings.osc_port;
+        let language = self.lang();
+        let events = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::time::timeout(
+                BATCH_OSC_SEND_TIMEOUT,
+                osc::send_parameter_batch(host, port, parameters),
+            )
+            .await;
+            let event = match result {
+                Ok(Ok((count, target))) => AppEvent::OscBatchSent {
+                    count,
+                    target: target.to_string(),
+                },
+                Ok(Err(error)) => AppEvent::OscBatchSendFailed(error.to_string()),
+                Err(_) => AppEvent::OscBatchSendFailed(
+                    i18n::t(language, i18n::keys::BATCH_OSC_SEND_TIMEOUT).to_owned(),
+                ),
+            };
+            send_event_with_timeout(&events, event).await;
+        });
+    }
+
+    pub(crate) fn enter_osc_debug_mode(&mut self) {
+        self.osc_debug_tx.send_replace(true);
+    }
+
+    pub(crate) fn leave_osc_debug_mode(&mut self) {
+        self.osc_debug_tx.send_replace(false);
+        self.persist_live_settings();
     }
 
     pub(crate) fn stop_report_if_running(&mut self, reason: &str) {
@@ -976,6 +1084,8 @@ impl FastHeartApp {
             return;
         }
         self.state.shutting_down = true;
+        self.osc_debug_tx.send_replace(false);
+        self.persist_live_settings();
         self.stop_report_if_running_key(i18n::keys::LOG_APP_EXITING_STOP_REPORT);
         if let Some(cancel) = self.http_receiver_cancel.take() {
             cancel.cancel();

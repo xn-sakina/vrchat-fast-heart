@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use rosc::{encoder, OscMessage, OscPacket, OscType};
+use serde_json::Value;
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, timeout, MissedTickBehavior};
@@ -16,14 +17,131 @@ use crate::log_buffer::LogLevel;
 const MAX_NETWORK_FAILURES: u8 = 10;
 const EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
+#[derive(Debug)]
+pub struct OscParameter {
+    addr: String,
+    value: OscType,
+}
+
+pub fn parse_parameter_batch(
+    input: &str,
+    language: crate::i18n::Language,
+) -> Result<Vec<OscParameter>, String> {
+    let value: Value = serde_json::from_str(input).map_err(|error| {
+        i18n::tf(
+            language,
+            i18n::keys::BATCH_OSC_INVALID_JSON,
+            &[("error", error.to_string())],
+        )
+    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| i18n::t(language, i18n::keys::BATCH_OSC_OBJECT_REQUIRED).to_owned())?;
+    if object.is_empty() {
+        return Err(i18n::t(language, i18n::keys::BATCH_OSC_EMPTY).to_owned());
+    }
+
+    object
+        .iter()
+        .map(|(addr, value)| {
+            crate::config::validate_osc_path_with_language(addr, language)?;
+            let value = match value {
+                Value::Bool(value) => OscType::Bool(*value),
+                Value::Number(value) => {
+                    if let Some(value) = value.as_i64() {
+                        let value = i32::try_from(value).map_err(|_| {
+                            i18n::tf(
+                                language,
+                                i18n::keys::BATCH_OSC_NUMBER_OUT_OF_RANGE,
+                                &[("path", addr.clone())],
+                            )
+                        })?;
+                        OscType::Int(value)
+                    } else if let Some(value) = value.as_u64() {
+                        let value = i32::try_from(value).map_err(|_| {
+                            i18n::tf(
+                                language,
+                                i18n::keys::BATCH_OSC_NUMBER_OUT_OF_RANGE,
+                                &[("path", addr.clone())],
+                            )
+                        })?;
+                        OscType::Int(value)
+                    } else {
+                        let value = value.as_f64().ok_or_else(|| {
+                            i18n::tf(
+                                language,
+                                i18n::keys::BATCH_OSC_NUMBER_OUT_OF_RANGE,
+                                &[("path", addr.clone())],
+                            )
+                        })?;
+                        if !value.is_finite() || value < f32::MIN as f64 || value > f32::MAX as f64
+                        {
+                            return Err(i18n::tf(
+                                language,
+                                i18n::keys::BATCH_OSC_NUMBER_OUT_OF_RANGE,
+                                &[("path", addr.clone())],
+                            ));
+                        }
+                        OscType::Float(value as f32)
+                    }
+                }
+                _ => {
+                    return Err(i18n::tf(
+                        language,
+                        i18n::keys::BATCH_OSC_UNSUPPORTED_VALUE,
+                        &[("path", addr.clone())],
+                    ));
+                }
+            };
+
+            Ok(OscParameter {
+                addr: addr.clone(),
+                value,
+            })
+        })
+        .collect()
+}
+
+pub async fn send_parameter_batch(
+    host: String,
+    port: u16,
+    parameters: Vec<OscParameter>,
+) -> anyhow::Result<(usize, SocketAddr)> {
+    let target = format!("{host}:{port}");
+    let target_addr = lookup_host(&target)
+        .await?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("could not resolve {target}"))?;
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let count = parameters.len();
+
+    for parameter in parameters {
+        let packet = OscPacket::Message(OscMessage {
+            addr: parameter.addr,
+            args: vec![parameter.value],
+        });
+        let bytes = encoder::encode(&packet)?;
+        socket.send_to(&bytes, target_addr).await?;
+    }
+
+    Ok((count, target_addr))
+}
+
 pub async fn run_reporter(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
+    osc_debug_mode: watch::Receiver<bool>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
-    if let Err(error) =
-        run_reporter_inner(settings, latest_heart_rate, events.clone(), cancel).await
+    if let Err(error) = run_reporter_inner(
+        settings,
+        latest_heart_rate,
+        osc_debug_mode,
+        events.clone(),
+        cancel,
+    )
+    .await
     {
         let message = error.to_string();
         send_event(
@@ -42,6 +160,7 @@ pub async fn run_reporter(
 async fn run_reporter_inner(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
+    osc_debug_mode: watch::Receiver<bool>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -104,6 +223,11 @@ async fn run_reporter_inner(
                 return Ok(());
             }
             _ = tick.tick() => {
+                if *osc_debug_mode.borrow() {
+                    stale_since = None;
+                    continue;
+                }
+
                 let snapshot = latest_heart_rate.borrow().clone();
                 let Some(snapshot) = snapshot else {
                     continue;
@@ -200,5 +324,57 @@ async fn resolve_target(
                 })?;
             Ok(ResolveOutcome::Resolved(addr))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rosc::OscType;
+
+    use super::parse_parameter_batch;
+    use crate::i18n::Language;
+
+    #[test]
+    fn parses_vrchat_parameter_batch() {
+        let parameters = parse_parameter_batch(
+            r#"{
+                "/avatar/parameters/LipSync_Enhanced": true,
+                "/avatar/parameters/EyeLook_Smoothing": false,
+                "/avatar/parameters/Mode": 2,
+                "/avatar/parameters/Blend": 0.75
+            }"#,
+            Language::En,
+        )
+        .unwrap();
+
+        assert_eq!(parameters.len(), 4);
+        assert!(parameters.iter().any(|parameter| {
+            parameter.addr == "/avatar/parameters/LipSync_Enhanced"
+                && matches!(&parameter.value, OscType::Bool(true))
+        }));
+        assert!(parameters.iter().any(|parameter| {
+            parameter.addr == "/avatar/parameters/Mode"
+                && matches!(&parameter.value, OscType::Int(2))
+        }));
+        assert!(parameters.iter().any(|parameter| {
+            parameter.addr == "/avatar/parameters/Blend"
+                && matches!(&parameter.value, OscType::Float(value) if *value == 0.75)
+        }));
+    }
+
+    #[test]
+    fn rejects_non_scalar_parameter_values() {
+        let error = parse_parameter_batch(r#"{"/avatar/parameters/Mode": [1, 2]}"#, Language::En)
+            .unwrap_err();
+
+        assert!(error.contains("boolean, 32-bit integer, or decimal"));
+    }
+
+    #[test]
+    fn rejects_invalid_osc_paths() {
+        let error =
+            parse_parameter_batch(r#"{"avatar/parameters/Mode": 1}"#, Language::En).unwrap_err();
+
+        assert_eq!(error, "OSC path must start with /.");
     }
 }
