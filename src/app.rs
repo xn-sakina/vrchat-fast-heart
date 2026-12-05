@@ -270,13 +270,10 @@ impl FastHeartApp {
         let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
-        let chatbox_template = if settings.chatbox.enabled {
-            ChatTemplate::compile(&settings.chatbox.template)
-                .ok()
-                .map(Arc::new)
-        } else {
-            None
-        };
+        let chatbox_template = settings
+            .chatbox
+            .enabled
+            .then(|| Arc::new(ChatTemplate::compile(&settings.chatbox.template)));
         let (chatbox_tx, _) = watch::channel(chatbox_template);
         let shutdown = CancellationToken::new();
 
@@ -895,9 +892,11 @@ impl FastHeartApp {
         self.report_handle = Some(handle);
     }
 
-    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings, template: Arc<ChatTemplate>) {
-        self.chatbox_tx
-            .send_replace(settings.enabled.then_some(template));
+    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings) {
+        let template = settings
+            .enabled
+            .then(|| Arc::new(ChatTemplate::compile(&settings.template)));
+        self.chatbox_tx.send_replace(template);
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
     }

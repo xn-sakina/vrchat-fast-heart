@@ -120,7 +120,6 @@ fn main() -> anyhow::Result<()> {
                 true
             });
             Theme::change(ThemeMode::Light, Some(window), cx);
-            chatbox_editor::apply_chatbox_highlight_color(cx);
             Theme::global_mut(cx).scrollbar_show = ScrollbarShow::Always;
             let view = cx.new(|cx| {
                 app::FastHeartApp::new(window, cx, runtime, activation_rx, shutdown_signal_rx)

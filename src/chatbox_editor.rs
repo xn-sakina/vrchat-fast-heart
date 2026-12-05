@@ -1,9 +1,7 @@
-use std::sync::Arc;
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, rgb, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -11,19 +9,16 @@ use gpui_component::{
     highlighter::{LanguageConfig, LanguageRegistry},
     input::{InputEvent, InputState},
     switch::Switch,
-    v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, Icon, Sizable as _, Theme,
+    v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, Icon, Sizable as _,
+    StyledExt as _,
 };
 
 use crate::app::FastHeartApp;
-use crate::chatbox::{
-    self, ChatTemplate, ChatboxSettings, TemplateError, BPM_VARIABLE, MAX_LENGTH,
-};
+use crate::chatbox::{self, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_LENGTH};
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
 use crate::i18n::{self, keys};
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
-const SUPPORTED_STYLE: &str = "link_text";
-const UNKNOWN_STYLE: &str = "hint";
 
 pub fn prepare_highlighting() {
     LanguageRegistry::singleton().register(
@@ -32,19 +27,12 @@ pub fn prepare_highlighting() {
             CHATBOX_HIGHLIGHTER,
             tree_sitter_handlebars::LANGUAGE.into(),
             vec![],
-            &highlight_query(),
+            &HIGHLIGHT_QUERY,
             "",
             "",
         ),
     );
     chatbox::warm_up();
-}
-
-pub(crate) fn apply_chatbox_highlight_color(cx: &mut App) {
-    let theme = Arc::make_mut(&mut Theme::global_mut(cx).highlight_theme);
-    theme.style.syntax.hint = Some(
-        serde_json::from_str(r##"{"color":"#a13f4b"}"##).expect("valid chatbox highlight color"),
-    );
 }
 
 pub(crate) fn new_chatbox_input(
@@ -65,40 +53,13 @@ pub(crate) fn new_chatbox_input(
     })
 }
 
-fn highlight_query() -> String {
-    let supported = format!(r"^\{{\{{\s*{BPM_VARIABLE}\s*\}}\}}$");
-    let escaped = r"(^|[^\\])(?:\\\\)*\\$";
-    let complete = r"^\{\{(?:[^{}]*|\{[^{}]*\})\}\}$";
-    // Capture normal text as well so GPUI keeps separated variables in
-    // separate colored runs.
-    let mut query = String::from("(text) @plain\n");
-    for (capture, nodes, predicate, complete_only) in [
-        (SUPPORTED_STYLE, "(expression)", "#match?", String::new()),
-        (
-            UNKNOWN_STYLE,
-            "[(expression) (raw_expression) (comment) (partial) (ERROR)]",
-            "#not-match?",
-            format!("(#match? @{UNKNOWN_STYLE} {complete:?})"),
-        ),
-    ] {
-        query.push_str(&format!(
-            "((template . {nodes} @{capture})
-               {complete_only}
-               ({predicate} @{capture} {supported:?}))
-             ((template (_) @previous . {nodes} @{capture})
-               (#not-match? @previous {escaped:?})
-               {complete_only}
-               ({predicate} @{capture} {supported:?}))\n"
-        ));
-    }
-    query
-}
-
 struct ChatboxDraft {
     enabled: bool,
     source: SharedString,
     length: usize,
-    validation: Result<(), TemplateError>,
+    empty: bool,
+    unknown_variable: bool,
+    syntax: ChatboxSyntax,
     _input_changes: Subscription,
 }
 
@@ -125,16 +86,20 @@ impl ChatboxDraft {
                     });
                     return;
                 }
-                draft.validation = chatbox::check_draft(&source, length);
+                draft.empty = source.trim().is_empty();
+                draft.unknown_variable = draft.syntax.has_unknown_variable(&source);
                 draft.length = length;
                 draft.source = source;
                 cx.notify();
             });
         let length = chatbox::character_count(&settings.template);
+        let mut syntax = ChatboxSyntax::new();
         Self {
             enabled: settings.enabled,
             length,
-            validation: chatbox::check_draft(&settings.template, length),
+            empty: settings.template.trim().is_empty(),
+            unknown_variable: syntax.has_unknown_variable(&settings.template),
+            syntax,
             source: settings.template.into(),
             _input_changes: input_changes,
         }
@@ -142,24 +107,38 @@ impl ChatboxDraft {
 }
 
 impl FastHeartApp {
-    pub(crate) fn render_chatbox_button(&self, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn render_chatbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.state.settings.chatbox.enabled;
         let hint = if enabled {
             keys::CHATBOX_ENABLED_HINT
         } else {
             keys::CHATBOX_HINT
         };
-        Button::new("configure-osc-chatbox")
-            .small()
-            .ghost()
-            .icon(
-                Icon::empty()
-                    .path("icons/message-square.svg")
-                    .when(enabled, |icon| icon.text_color(rgb(0x54a678))),
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                Button::new("configure-osc-chatbox")
+                    .small()
+                    .ghost()
+                    .icon(Icon::empty().path("icons/message-square.svg"))
+                    .tooltip(i18n::t(self.lang(), hint).to_owned())
+                    .disabled(self.state.shutting_down)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_chatbox_modal(window, cx))),
             )
-            .tooltip(i18n::t(self.lang(), hint).to_owned())
-            .disabled(self.state.shutting_down)
-            .on_click(cx.listener(|app, _, window, cx| app.open_chatbox_modal(window, cx)))
+            .when(enabled, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(3.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().background)
+                        .bg(cx.theme().green),
+                )
+            })
     }
 
     fn open_chatbox_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,22 +159,15 @@ impl FastHeartApp {
             let enabled = current.enabled;
             let theme = cx.theme();
             let length = current.length;
-            let issue = current.validation.err();
-            let message = issue.and_then(|issue| {
-                let key = match issue {
-                    TemplateError::Empty => keys::CHATBOX_EMPTY,
-                    TemplateError::TooLong => keys::CHATBOX_TOO_LONG,
-                    TemplateError::Incomplete => return None,
-                    TemplateError::UnknownVariable => keys::CHATBOX_UNAVAILABLE_VARIABLE,
-                    TemplateError::Invalid => keys::CHATBOX_INVALID,
-                };
-                Some(i18n::t(language, key))
-            });
-            let message_color = match issue {
-                Some(TemplateError::UnknownVariable | TemplateError::Invalid) => {
-                    rgb(0x866100).into()
-                }
-                _ => theme.red,
+            let empty = current.empty;
+            let message = if empty {
+                Some((keys::CHATBOX_EMPTY, theme.red))
+            } else if current.unknown_variable {
+                Some((keys::CHATBOX_UNAVAILABLE_VARIABLE, theme.yellow))
+            } else if length > MAX_LENGTH {
+                Some((keys::CHATBOX_TOO_LONG, theme.yellow))
+            } else {
+                None
             };
             let switch_draft = draft.clone();
             let switch_input = input.clone();
@@ -215,11 +187,12 @@ impl FastHeartApp {
                             cx,
                         ))
                         .child(
-                            h_flex()
+                            v_flex()
                                 .id("chatbox-switch-row")
                                 .track_focus(&switch_focus)
-                                .items_center()
-                                .gap_2()
+                                .items_start()
+                                .gap_1()
+                                .child(field_label(i18n::t(language, keys::CHATBOX_ENABLE), cx))
                                 .child(
                                     Switch::new("chatbox-enabled")
                                         .flex_none()
@@ -235,17 +208,13 @@ impl FastHeartApp {
                                                 switch_focus_handle.focus(window);
                                             }
                                         }),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .child(i18n::t(language, keys::CHATBOX_ENABLE)),
                                 ),
                         )
                         .child(
                             v_flex()
                                 .w_full()
                                 .gap_1()
+                                .child(field_label(i18n::t(language, keys::CHATBOX_TEXT), cx))
                                 .child(
                                     div()
                                         .w_full()
@@ -278,14 +247,12 @@ impl FastHeartApp {
                                         .justify_between()
                                         .gap_2()
                                         .text_xs()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_color(message_color)
-                                                .when_some(message, |div, message| {
-                                                    div.child(message)
-                                                }),
-                                        )
+                                        .child(div().flex_1().when_some(
+                                            message,
+                                            |div, (key, color)| {
+                                                div.text_color(color).child(i18n::t(language, key))
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .flex_none()
@@ -309,25 +276,15 @@ impl FastHeartApp {
                         Button::new("save-osc-chatbox")
                             .primary()
                             .label(i18n::t(language, keys::CHATBOX_SAVE))
-                            .disabled(issue.is_some())
+                            .disabled(empty)
                             .on_click(move |_, window, cx| {
                                 let current = draft.read(cx);
                                 let settings = ChatboxSettings {
                                     enabled: current.enabled,
                                     template: current.source.to_string(),
                                 };
-                                let template = match ChatTemplate::compile(&settings.template) {
-                                    Ok(template) => Arc::new(template),
-                                    Err(error) => {
-                                        draft.update(cx, |draft, cx| {
-                                            draft.validation = Err(error);
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                };
                                 app.update(cx, |app, cx| {
-                                    app.save_chatbox(settings, template);
+                                    app.save_chatbox(settings);
                                     cx.notify();
                                 });
                                 window.close_modal(cx);
@@ -345,6 +302,14 @@ impl FastHeartApp {
     }
 }
 
+fn field_label(label: &str, cx: &App) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_semibold()
+        .text_color(cx.theme().foreground)
+        .child(label.to_owned())
+}
+
 fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut App) {
     let app = app.downgrade();
     window.defer(cx, move |window, cx| {
@@ -359,7 +324,8 @@ fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::{highlight_query, SUPPORTED_STYLE, UNKNOWN_STYLE};
+    use crate::chatbox::{HIGHLIGHT_QUERY, SUPPORTED_STYLE, UNKNOWN_STYLE};
+    use gpui_component::highlighter::HighlightTheme;
     use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
     #[test]
@@ -369,7 +335,7 @@ mod tests {
         let mut parser = Parser::new();
         parser.set_language(&language).unwrap();
         let tree = parser.parse(source, None).unwrap();
-        let query = Query::new(&language, &highlight_query()).unwrap();
+        let query = Query::new(&language, &HIGHLIGHT_QUERY).unwrap();
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
         let mut styled = Vec::new();
@@ -389,5 +355,18 @@ mod tests {
                 ("{{bpm}}", SUPPORTED_STYLE),
             ]
         );
+    }
+
+    #[test]
+    fn unavailable_variables_have_red_foreground_in_both_default_themes() {
+        for theme in [
+            HighlightTheme::default_light(),
+            HighlightTheme::default_dark(),
+        ] {
+            let style = theme.style(UNKNOWN_STYLE).unwrap();
+            let color = gpui::Rgba::from(style.color.unwrap());
+            assert!(color.r > color.g && color.r > color.b);
+            assert!(style.underline.is_none());
+        }
     }
 }

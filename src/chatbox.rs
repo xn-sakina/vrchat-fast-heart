@@ -1,17 +1,20 @@
-use std::{num::NonZeroU16, sync::LazyLock};
+use std::{num::NonZeroU16, ops::Range, sync::LazyLock};
 
 use handlebars::{template::TemplateElement, Handlebars, RenderError, Template};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
 pub const MAX_LENGTH: usize = 144;
 const DEFAULT_TEMPLATE: &str = "♡ {{bpm}}";
 const TEMPLATE_NAME: &str = "chatbox";
-pub(crate) const BPM_VARIABLE: &str = "bpm";
-static TEMPLATE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\(?s:.)|(\{\{\{[^{}]*\}\}\}|\{\{([^{}]*)\}\})|(\{\{)")
-        .expect("valid template token pattern")
+const BPM_VARIABLE: &str = "bpm";
+pub(crate) const SUPPORTED_STYLE: &str = "link_text";
+pub(crate) const UNKNOWN_STYLE: &str = "variable.special";
+pub(crate) static HIGHLIGHT_QUERY: LazyLock<String> = LazyLock::new(highlight_query);
+static PLACEHOLDER_QUERY: LazyLock<Query> = LazyLock::new(|| {
+    Query::new(&tree_sitter_handlebars::LANGUAGE.into(), &HIGHLIGHT_QUERY)
+        .expect("valid chatbox highlight query")
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,44 +32,45 @@ impl Default for ChatboxSettings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TemplateError {
-    Empty,
-    TooLong,
-    Incomplete,
-    UnknownVariable,
-    Invalid,
-}
-
 pub struct ChatTemplate(Handlebars<'static>);
 
 impl ChatTemplate {
-    pub fn compile(source: &str) -> Result<Self, TemplateError> {
-        check_draft(source, character_count(source))?;
-
-        let parsed = Template::compile(source).map_err(|_| TemplateError::Invalid)?;
-        let supported = parsed.elements.iter().all(|element| match element {
-            TemplateElement::RawString(_) => true,
-            TemplateElement::Expression(expression) => {
-                expression.name.as_name() == Some(BPM_VARIABLE)
-                    && expression.params.is_empty()
-                    && expression.hash.is_empty()
-            }
-            _ => false,
-        });
-        if !supported {
-            return Err(TemplateError::Invalid);
-        }
-
+    pub fn compile(source: &str) -> Self {
+        let parsed = Template::compile(source)
+            .ok()
+            .filter(|template| {
+                template.elements.iter().all(|element| match element {
+                    TemplateElement::RawString(_) => true,
+                    TemplateElement::Expression(expression) => {
+                        expression.name.as_name() == Some(BPM_VARIABLE)
+                            && expression.params.is_empty()
+                            && expression.hash.is_empty()
+                    }
+                    _ => false,
+                })
+            })
+            .unwrap_or_else(|| compile_with_literals(source));
         let mut engine = Handlebars::new();
         engine.set_strict_mode(true);
         engine.register_template(TEMPLATE_NAME, parsed);
-        Ok(Self(engine))
+        Self(engine)
     }
 
     pub fn render(&self, bpm: NonZeroU16) -> Result<String, RenderError> {
-        self.0
-            .render(TEMPLATE_NAME, &json!({ (BPM_VARIABLE): bpm.get() }))
+        let mut message = self
+            .0
+            .render(TEMPLATE_NAME, &json!({ (BPM_VARIABLE): bpm.get() }))?;
+        // Preserve the saved draft, while keeping the wire payload within
+        // VRChat's length limit and OSC's null-terminated string format.
+        let mut length = 0;
+        message.retain(|ch| {
+            if ch == '\0' {
+                return false;
+            }
+            length += ch.len_utf16();
+            length <= MAX_LENGTH
+        });
+        Ok(message)
     }
 }
 
@@ -74,45 +78,106 @@ pub fn character_count(source: &str) -> usize {
     source.encode_utf16().count()
 }
 
-pub(crate) fn check_draft(source: &str, length: usize) -> Result<(), TemplateError> {
-    if length > MAX_LENGTH {
-        return Err(TemplateError::TooLong);
-    }
-    if source.trim().is_empty() {
-        return Err(TemplateError::Empty);
-    }
-    if source.contains('\0') {
-        return Err(TemplateError::Invalid);
+pub(crate) struct ChatboxSyntax {
+    parser: Parser,
+    cursor: QueryCursor,
+}
+
+impl ChatboxSyntax {
+    pub(crate) fn new() -> Self {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_handlebars::LANGUAGE.into())
+            .expect("compatible Handlebars grammar");
+        Self {
+            parser,
+            cursor: QueryCursor::new(),
+        }
     }
 
-    let mut incomplete = false;
-    for captures in TEMPLATE_TOKEN.captures_iter(source) {
-        if captures.get(1).is_some() && !is_bpm(captures.get(2)) {
-            return Err(TemplateError::UnknownVariable);
+    pub(crate) fn has_unknown_variable(&mut self, source: &str) -> bool {
+        source.contains("{{") && self.variables(source, UNKNOWN_STYLE, |_| true)
+    }
+
+    fn variables(
+        &mut self,
+        source: &str,
+        style: &str,
+        mut found: impl FnMut(Range<usize>) -> bool,
+    ) -> bool {
+        let Some(tree) = self.parser.parse(source, None) else {
+            return false;
+        };
+        let query = &*PLACEHOLDER_QUERY;
+        let style_index = query
+            .capture_index_for_name(style)
+            .expect("known placeholder style");
+        let mut captures = self
+            .cursor
+            .captures(query, tree.root_node(), source.as_bytes());
+        while let Some((matched, index)) = captures.next() {
+            let capture = matched.captures[*index];
+            if capture.index == style_index && found(capture.node.byte_range()) {
+                return true;
+            }
         }
-        incomplete |= captures.get(3).is_some();
+        false
     }
-    if incomplete {
-        Err(TemplateError::Incomplete)
-    } else {
-        Ok(())
-    }
+}
+
+fn compile_with_literals(source: &str) -> Template {
+    // Handlebars renders the supported expressions. Keep surrounding source
+    // as literal text so malformed or unavailable expressions survive intact.
+    let mut template = Template::default();
+    let bpm = Template::compile("{{bpm}}").expect("valid heart-rate placeholder");
+    let mut offset = 0;
+    ChatboxSyntax::new().variables(source, SUPPORTED_STYLE, |range| {
+        if range.start < offset {
+            return false;
+        }
+        template.elements.push(TemplateElement::RawString(
+            source[offset..range.start].to_owned(),
+        ));
+        template.elements.extend(bpm.elements.iter().cloned());
+        offset = range.end;
+        false
+    });
+    template
+        .elements
+        .push(TemplateElement::RawString(source[offset..].to_owned()));
+    template
 }
 
 pub(crate) fn warm_up() {
-    LazyLock::force(&TEMPLATE_TOKEN);
+    LazyLock::force(&PLACEHOLDER_QUERY);
 }
 
-fn is_bpm(name: Option<regex::Match<'_>>) -> bool {
-    name.is_some_and(|name| name.as_str().trim() == BPM_VARIABLE)
-}
-
-#[cfg(test)]
-fn placeholders(source: &str) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> + '_ {
-    TEMPLATE_TOKEN.captures_iter(source).filter_map(|captures| {
-        let token = captures.get(1)?;
-        Some((token.range(), is_bpm(captures.get(2))))
-    })
+fn highlight_query() -> String {
+    let supported = format!(r"^\{{\{{\s*{BPM_VARIABLE}\s*\}}\}}$");
+    let escaped = r"(^|[^\\])(?:\\\\)*\\$";
+    let complete = r"^\{\{(?:[^{}]*|\{[^{}]*\})\}\}$";
+    // Capture plain text so GPUI keeps adjacent highlights as separate runs.
+    let mut query = String::from("(text) @plain\n");
+    for (capture, nodes, predicate, complete_only) in [
+        (SUPPORTED_STYLE, "(expression)", "#match?", String::new()),
+        (
+            UNKNOWN_STYLE,
+            "[(expression) (raw_expression) (comment) (partial) (ERROR)]",
+            "#not-match?",
+            format!("(#match? @{UNKNOWN_STYLE} {complete:?})"),
+        ),
+    ] {
+        query.push_str(&format!(
+            "((template . {nodes} @{capture})
+               {complete_only}
+               ({predicate} @{capture} {supported:?}))
+             ((template (_) @previous . {nodes} @{capture})
+               (#not-match? @previous {escaped:?})
+               {complete_only}
+               ({predicate} @{capture} {supported:?}))\n"
+        ));
+    }
+    query
 }
 
 #[cfg(test)]
@@ -121,57 +186,49 @@ mod tests {
 
     #[test]
     fn renders_repeated_bpm_and_preserves_multiline_text() {
-        let template = ChatTemplate::compile("♡ {{bpm}}\n心率 {{ bpm }}").unwrap();
+        let template = ChatTemplate::compile("♡ {{bpm}}\n心率 {{ bpm }}");
         let bpm = NonZeroU16::new(82).unwrap();
         assert_eq!(template.render(bpm).unwrap(), "♡ 82\n心率 82");
     }
 
     #[test]
-    fn distinguishes_supported_and_unknown_variables() {
-        let source = "♡ {{bpm}} {{bpn}}";
-        let tokens = placeholders(source)
-            .map(|(range, valid)| (&source[range], valid))
-            .collect::<Vec<_>>();
-        assert_eq!(tokens, [("{{bpm}}", true), ("{{bpn}}", false)]);
-        assert_eq!(
-            ChatTemplate::compile(source).err(),
-            Some(TemplateError::UnknownVariable)
-        );
-        assert_eq!(
-            ChatTemplate::compile("{{#if bpm}}ok{{/if}}").err(),
-            Some(TemplateError::UnknownVariable)
-        );
+    fn unavailable_or_unfinished_expressions_are_sent_literally() {
+        let bpm = NonZeroU16::new(82).unwrap();
+        for (source, expected) in [
+            ("♡ {{bpm}} {{ bpn }}", "♡ 82 {{ bpn }}"),
+            ("{{bpn}} {{bpm}} {{", "{{bpn}} 82 {{"),
+            ("{{#if bpm}}ok{{/if}}", "{{#if bpm}}ok{{/if}}"),
+            (r"\{{bpm}}", "{{bpm}}"),
+        ] {
+            assert_eq!(ChatTemplate::compile(source).render(bpm).unwrap(), expected);
+        }
     }
 
     #[test]
     fn waits_for_the_complete_variable_before_flagging_it() {
-        for source in ["♡ {{", "{{b", "{{bpn", "{{bpn}"] {
-            assert_eq!(
-                check_draft(source, character_count(source)),
-                Err(TemplateError::Incomplete)
-            );
+        let mut syntax = ChatboxSyntax::new();
+        for source in ["{{bpn}}", "{{{bpm}}}", "{{bpn}} {{"] {
+            assert!(syntax.has_unknown_variable(source), "{source}");
         }
-        for source in ["{{bpn}}", "{{}}", "{{{bpm}}}", "{{bpn}} {{"] {
-            assert_eq!(
-                check_draft(source, character_count(source)),
-                Err(TemplateError::UnknownVariable)
-            );
-        }
-        for source in [r"\{{bpn}}", "{{ bpm }}", "plain text"] {
-            assert!(check_draft(source, character_count(source)).is_ok());
+        for source in [
+            "♡ {{",
+            "{{bpn",
+            "{{bpn}",
+            r"\{{bpn}}",
+            "{{ bpm }}",
+            "plain text",
+        ] {
+            assert!(!syntax.has_unknown_variable(source), "{source}");
         }
     }
+
     #[test]
-    fn rejects_empty_or_oversized_templates() {
+    fn rendered_text_respects_osc_string_and_vrchat_length_limits() {
+        let bpm = NonZeroU16::new(82).unwrap();
+        let source = format!("{}\0💓tail", "心".repeat(MAX_LENGTH - 1));
         assert_eq!(
-            ChatTemplate::compile(" \n").err(),
-            Some(TemplateError::Empty)
-        );
-        assert!(ChatTemplate::compile(&"心".repeat(MAX_LENGTH)).is_ok());
-        assert!(ChatTemplate::compile(&"❤️".repeat(MAX_LENGTH / 2)).is_ok());
-        assert_eq!(
-            ChatTemplate::compile(&"💓".repeat(MAX_LENGTH / 2 + 1)).err(),
-            Some(TemplateError::TooLong)
+            ChatTemplate::compile(&source).render(bpm).unwrap(),
+            "心".repeat(MAX_LENGTH - 1)
         );
     }
 }

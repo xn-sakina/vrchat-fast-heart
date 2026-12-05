@@ -403,7 +403,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let (heart_rate, snapshot) = watch::channel(Some(HeartRateSnapshot::new(0)));
         let (_debug, debug_mode) = watch::channel(false);
-        let template = Arc::new(ChatTemplate::compile("♡ {{bpm}}").unwrap());
+        let template = Arc::new(ChatTemplate::compile("♡ {{bpm}} {{bpn}}"));
         let (chatbox, current_template) = watch::channel(Some(template.clone()));
         let (events, _event_rx) = mpsc::channel(32);
         let reporter = tokio::spawn(run_reporter(
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(
             chat_report.args,
             [
-                OscType::String("♡ 82".into()),
+                OscType::String("♡ 82 {{bpn}}".into()),
                 OscType::Bool(true),
                 OscType::Bool(false),
             ]
