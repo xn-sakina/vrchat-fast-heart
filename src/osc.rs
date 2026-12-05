@@ -1,4 +1,6 @@
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rosc::{encoder, OscMessage, OscPacket, OscType};
@@ -9,6 +11,7 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::AppEvent;
+use crate::chatbox::ChatTemplate;
 use crate::config::Settings;
 use crate::heart_rate::{HeartRateSnapshot, HEART_RATE_STOP_AFTER};
 use crate::i18n;
@@ -16,6 +19,7 @@ use crate::log_buffer::LogLevel;
 
 const MAX_NETWORK_FAILURES: u8 = 10;
 const EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+const CHATBOX_INPUT: &str = "/chatbox/input";
 
 #[derive(Debug)]
 pub struct OscParameter {
@@ -131,6 +135,7 @@ pub async fn run_reporter(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
+    chatbox_template: watch::Receiver<Option<Arc<ChatTemplate>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
@@ -138,6 +143,7 @@ pub async fn run_reporter(
         settings,
         latest_heart_rate,
         osc_debug_mode,
+        chatbox_template,
         events.clone(),
         cancel,
     )
@@ -161,6 +167,7 @@ async fn run_reporter_inner(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
+    chatbox_template: watch::Receiver<Option<Arc<ChatTemplate>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -214,6 +221,7 @@ async fn run_reporter_inner(
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 send_event(&events, AppEvent::ReportStopped {
                     reason: i18n::t(settings.language, i18n::keys::REPORT_USER_CANCELLED).to_owned(),
@@ -283,11 +291,62 @@ async fn run_reporter_inner(
                             }).await;
                             return Ok(());
                         }
+                        continue;
+                    }
+                }
+
+                let Some(bpm) = NonZeroU16::new(snapshot.bpm) else {
+                    continue;
+                };
+                let Some(template) = chatbox_template.borrow().clone() else {
+                    continue;
+                };
+                // The device may have disconnected or returned zero while the
+                // avatar parameter was being sent.
+                if *osc_debug_mode.borrow()
+                    || !latest_heart_rate.borrow().as_ref().is_some_and(|latest| {
+                        latest.bpm != 0 && latest.is_fresh()
+                    })
+                {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    result = send_chatbox(&socket, target_addr, &template, bpm) => {
+                        if let Err(error) = result {
+                            let _ = events.try_send(AppEvent::Log(
+                                LogLevel::Warn,
+                                i18n::tf(
+                                    settings.language,
+                                    i18n::keys::CHATBOX_SEND_FAILED,
+                                    &[("error", error.to_string())],
+                                ),
+                            ));
+                        }
                     }
                 }
             }
         }
     }
+}
+
+async fn send_chatbox(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    template: &ChatTemplate,
+    bpm: NonZeroU16,
+) -> anyhow::Result<()> {
+    let packet = OscPacket::Message(OscMessage {
+        addr: CHATBOX_INPUT.into(),
+        args: vec![
+            OscType::String(template.render(bpm)?),
+            OscType::Bool(true),
+            OscType::Bool(false),
+        ],
+    });
+    socket.send_to(&encoder::encode(&packet)?, target).await?;
+    Ok(())
 }
 
 async fn send_event(events: &mpsc::Sender<AppEvent>, event: AppEvent) {
@@ -329,10 +388,89 @@ async fn resolve_target(
 
 #[cfg(test)]
 mod tests {
-    use rosc::OscType;
-
-    use super::parse_parameter_batch;
+    use super::*;
     use crate::i18n::Language;
+
+    #[tokio::test]
+    async fn chat_tracks_reporting_and_skips_missing_or_zero_readings() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let settings = Settings {
+            osc_port: receiver.local_addr().unwrap().port(),
+            report_interval_secs: 1,
+            ..Settings::default()
+        };
+        let avatar_path = settings.osc_path.clone();
+        let cancel = CancellationToken::new();
+        let (heart_rate, snapshot) = watch::channel(Some(HeartRateSnapshot::new(0)));
+        let (_debug, debug_mode) = watch::channel(false);
+        let template = Arc::new(ChatTemplate::compile("♡ {{bpm}}").unwrap());
+        let (chatbox, current_template) = watch::channel(Some(template.clone()));
+        let (events, _event_rx) = mpsc::channel(32);
+        let reporter = tokio::spawn(run_reporter(
+            settings,
+            snapshot,
+            debug_mode,
+            current_template,
+            events,
+            cancel.clone(),
+        ));
+
+        let zero_report = receive_message(&receiver).await;
+        assert_eq!(zero_report.addr, avatar_path);
+        assert_eq!(zero_report.args, [OscType::Int(0)]);
+        assert_no_packet(&receiver, Duration::from_millis(100)).await;
+
+        heart_rate.send_replace(Some(HeartRateSnapshot::new(82)));
+        let avatar_report = receive_message(&receiver).await;
+        assert_eq!(avatar_report.addr, avatar_path);
+        assert_eq!(avatar_report.args, [OscType::Int(82)]);
+        let chat_report = receive_message(&receiver).await;
+        assert_eq!(chat_report.addr, CHATBOX_INPUT);
+        assert_eq!(
+            chat_report.args,
+            [
+                OscType::String("♡ 82".into()),
+                OscType::Bool(true),
+                OscType::Bool(false),
+            ]
+        );
+
+        chatbox.send_replace(None);
+        assert_eq!(receive_message(&receiver).await.addr, avatar_path);
+        assert_no_packet(&receiver, Duration::from_millis(100)).await;
+
+        chatbox.send_replace(Some(template));
+        heart_rate.send_replace(None);
+        assert_no_packet(&receiver, Duration::from_millis(1100)).await;
+
+        heart_rate.send_replace(Some(HeartRateSnapshot::new(91)));
+        assert_eq!(receive_message(&receiver).await.addr, avatar_path);
+        assert_eq!(receive_message(&receiver).await.addr, CHATBOX_INPUT);
+        cancel.cancel();
+        timeout(Duration::from_secs(1), reporter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_no_packet(&receiver, Duration::from_millis(1100)).await;
+    }
+
+    async fn receive_message(receiver: &UdpSocket) -> OscMessage {
+        let mut bytes = [0; 1024];
+        let length = timeout(Duration::from_secs(2), receiver.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, packet) = rosc::decoder::decode_udp(&bytes[..length]).unwrap();
+        let OscPacket::Message(message) = packet else {
+            panic!("expected an OSC message");
+        };
+        message
+    }
+
+    async fn assert_no_packet(receiver: &UdpSocket, duration: Duration) {
+        let mut bytes = [0; 1024];
+        assert!(timeout(duration, receiver.recv(&mut bytes)).await.is_err());
+    }
 
     #[test]
     fn parses_vrchat_parameter_batch() {

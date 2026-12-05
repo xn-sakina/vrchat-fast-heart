@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::chatbox::ChatboxSettings;
 use crate::i18n::{self, default_language, Language};
 
 pub const APP_NAME: &str = "vrchat-fast-heart";
@@ -19,6 +20,8 @@ pub struct Settings {
     pub osc_path: String,
     #[serde(default = "default_debug_osc_json")]
     pub debug_osc_json: String,
+    #[serde(default)]
+    pub chatbox: ChatboxSettings,
     #[serde(default = "default_report_interval_secs")]
     pub report_interval_secs: u64,
     #[serde(default = "default_language")]
@@ -35,6 +38,7 @@ impl Default for Settings {
             osc_port: 9000,
             osc_path: "/avatar/parameters/HeartRate".to_owned(),
             debug_osc_json: default_debug_osc_json(),
+            chatbox: ChatboxSettings::default(),
             report_interval_secs: default_report_interval_secs(),
             language: default_language(),
             last_device_id: None,
@@ -91,15 +95,11 @@ impl DraftSettings {
         validate_report_interval_secs_with_language(self.report_interval_secs, language)?;
 
         Ok(Settings {
-            http_receiver_enabled: current.http_receiver_enabled,
             osc_host: host.to_owned(),
             osc_port: port,
             osc_path: path.to_owned(),
-            debug_osc_json: current.debug_osc_json.clone(),
             report_interval_secs: self.report_interval_secs,
-            language: current.language,
-            last_device_id: current.last_device_id.clone(),
-            last_device_name: current.last_device_name.clone(),
+            ..current.clone()
         })
     }
 
@@ -279,6 +279,19 @@ mod tests {
     }
 
     #[test]
+    fn osc_draft_validation_preserves_chatbox_settings() {
+        let mut current = Settings::default();
+        current.chatbox.enabled = true;
+        current.chatbox.template = "心率 {{bpm}}".into();
+        let mut draft = DraftSettings::from(&current);
+        draft.osc_port = "9001".into();
+        let validated = draft.validate(&current).unwrap();
+        assert_eq!(validated.chatbox, current.chatbox);
+        let saved = serde_json::to_string(&validated).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap(), validated);
+    }
+
+    #[test]
     fn legacy_receiver_key_migrates_to_generic_http_receiver_key() {
         let json = serde_json::json!({
             "data_analyzer_enabled": true,
@@ -311,5 +324,7 @@ mod tests {
 
         let settings: Settings = serde_json::from_str(json).unwrap();
         assert!(settings.debug_osc_json.contains("LipSync_Enhanced"));
+        assert!(!settings.chatbox.enabled);
+        assert_eq!(settings.chatbox.template, "♡ {{bpm}}");
     }
 }

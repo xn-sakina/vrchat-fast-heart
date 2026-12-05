@@ -2,6 +2,8 @@
 
 mod app;
 mod ble;
+mod chatbox;
+mod chatbox_editor;
 mod config;
 mod gui;
 mod heart_chart;
@@ -30,6 +32,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app-icon.svg");
 const DEBUG_ICON_SVG: &[u8] = include_bytes!("../assets/icons/square-terminal.svg");
+const CHATBOX_ICON_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
 
 struct AppAssets;
 
@@ -38,6 +41,7 @@ impl AssetSource for AppAssets {
         Ok(match path {
             "app-icon.svg" => Some(Cow::Borrowed(APP_ICON_SVG)),
             "icons/square-terminal.svg" => Some(Cow::Borrowed(DEBUG_ICON_SVG)),
+            "icons/message-square.svg" => Some(Cow::Borrowed(CHATBOX_ICON_SVG)),
             _ => None,
         })
     }
@@ -47,6 +51,7 @@ impl AssetSource for AppAssets {
             vec![
                 SharedString::from("app-icon.svg"),
                 SharedString::from("icons/square-terminal.svg"),
+                SharedString::from("icons/message-square.svg"),
             ]
         } else {
             Vec::new()
@@ -92,6 +97,7 @@ fn main() -> anyhow::Result<()> {
 
     gpui_app.run(move |cx| {
         gpui_component::init(cx);
+        chatbox_editor::prepare_highlighting();
 
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(980.), px(720.)), cx)),

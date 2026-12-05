@@ -1,14 +1,15 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, px, relative, AnyElement, ClickEvent, Context, Entity, Focusable as _, Hsla,
-    ImageSource, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    Resource, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, px, relative, AnyElement, App, ClickEvent, Context, Div, Entity, Focusable as _,
+    Hsla, ImageSource, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, Resource, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{InputState, TextInput},
+    modal::Modal,
     scroll::Scrollbar,
     switch::Switch,
     tab::{Tab, TabBar},
@@ -26,6 +27,24 @@ use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
 use crate::heart_chart::{HeartRateChart, HeartRateChartColors};
 use crate::i18n::{self, LANGUAGE_OPTIONS};
 use crate::log_buffer::{LogEntry, LogLevel};
+
+pub(crate) const OSC_EDITOR_FONT: &str = if cfg!(target_os = "windows") {
+    "Consolas"
+} else {
+    "Menlo"
+};
+
+pub(crate) fn style_osc_modal(modal: Modal) -> Modal {
+    modal.width(px(620.)).gap(px(8.))
+}
+
+pub(crate) fn osc_modal_description(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .mb(px(8.))
+        .child(text.into())
+}
 
 impl FastHeartApp {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -834,6 +853,7 @@ impl FastHeartApp {
                             .when_some(config_message, |this, message| {
                                 this.child(config_inline_message(message, &self.state.config, cx))
                             })
+                            .child(self.render_chatbox_button(cx))
                             .child(
                                 Button::new("batch-osc-parameters")
                                     .small()
@@ -889,15 +909,8 @@ impl FastHeartApp {
             let footer_input = input.clone();
             let close_view = view.clone();
             let modal_close_view = view.clone();
-            let monospace_font = if cfg!(target_os = "windows") {
-                "Consolas"
-            } else {
-                "Menlo"
-            };
-
-            modal
+            style_osc_modal(modal)
                 .title(i18n::t(language, i18n::keys::UI_BATCH_OSC_TITLE))
-                .width(px(620.))
                 .h(px(520.))
                 .child(
                     v_flex()
@@ -908,16 +921,14 @@ impl FastHeartApp {
                         .h(px(388.))
                         .w_full()
                         .gap_3()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(i18n::tf(
-                                    language,
-                                    i18n::keys::UI_BATCH_OSC_DESCRIPTION,
-                                    &[("target", target)],
-                                )),
-                        )
+                        .child(osc_modal_description(
+                            i18n::tf(
+                                language,
+                                i18n::keys::UI_BATCH_OSC_DESCRIPTION,
+                                &[("target", target)],
+                            ),
+                            cx,
+                        ))
                         .child(
                             div().w_full().flex_1().min_h(px(0.)).child(
                                 TextInput::new(&input)
@@ -927,7 +938,7 @@ impl FastHeartApp {
                                     .h_full()
                                     .w_full()
                                     .text_xs()
-                                    .font_family(monospace_font),
+                                    .font_family(OSC_EDITOR_FONT),
                             ),
                         )
                         .child(

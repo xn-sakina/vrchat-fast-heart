@@ -13,6 +13,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
+use crate::chatbox::{ChatTemplate, ChatboxSettings};
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
@@ -213,6 +214,7 @@ pub struct FastHeartApp {
     shutdown: CancellationToken,
     heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
     osc_debug_tx: watch::Sender<bool>,
+    chatbox_tx: watch::Sender<Option<Arc<ChatTemplate>>>,
     report_cancel: Option<CancellationToken>,
     http_receiver_cancel: Option<CancellationToken>,
     http_receiver_generation: u64,
@@ -268,6 +270,14 @@ impl FastHeartApp {
         let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
+        let chatbox_template = if settings.chatbox.enabled {
+            ChatTemplate::compile(&settings.chatbox.template)
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let (chatbox_tx, _) = watch::channel(chatbox_template);
         let shutdown = CancellationToken::new();
 
         let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel(32);
@@ -283,8 +293,11 @@ impl FastHeartApp {
             settings.language,
             shutdown.child_token(),
         ));
-        let settings_writer_handle =
-            runtime.spawn(run_settings_writer(settings_save_rx, event_tx.clone()));
+        let settings_writer_handle = runtime.spawn(run_settings_writer(
+            settings_save_rx,
+            event_tx.clone(),
+            settings.clone(),
+        ));
         let (http_receiver_cancel, http_receiver_handle) = if settings.http_receiver_enabled {
             let cancel = shutdown.child_token();
             state.http_receiver = HttpReceiverState::Searching;
@@ -395,6 +408,7 @@ impl FastHeartApp {
             shutdown,
             heart_rate_tx,
             osc_debug_tx,
+            chatbox_tx,
             report_cancel: None,
             http_receiver_cancel,
             http_receiver_generation: u64::from(settings.http_receiver_enabled),
@@ -476,7 +490,6 @@ impl FastHeartApp {
                 self.state.device = DeviceState::Connecting(device_id);
                 self.state.latest_heart_rate = None;
                 self.state.heart_rate_history.clear();
-                self.heart_rate_tx.send_replace(None);
             }
             AppEvent::DeviceConnected(device) => {
                 if self
@@ -516,7 +529,6 @@ impl FastHeartApp {
                 self.state.latest_heart_rate = None;
                 self.state.heart_rate_history.clear();
                 self.state.resume_report_after_reconnect = false;
-                self.heart_rate_tx.send_replace(None);
             }
             AppEvent::DeviceDisconnected {
                 device_id,
@@ -554,12 +566,10 @@ impl FastHeartApp {
                 self.state.device = DeviceState::Disconnected(device_id);
                 self.state.latest_heart_rate = None;
                 self.state.heart_rate_history.clear();
-                self.heart_rate_tx.send_replace(None);
             }
             AppEvent::HeartRateUpdated(snapshot) => {
                 self.state.latest_heart_rate = Some(snapshot.clone());
                 self.push_heart_rate_history(&snapshot);
-                self.heart_rate_tx.send_replace(Some(snapshot));
                 self.try_resume_report_after_reconnect();
             }
             AppEvent::LastDeviceSaved {
@@ -664,6 +674,7 @@ impl FastHeartApp {
                 settings.last_device_id = self.state.settings.last_device_id.clone();
                 settings.last_device_name = self.state.settings.last_device_name.clone();
                 settings.debug_osc_json = self.state.settings.debug_osc_json.clone();
+                settings.chatbox = self.state.settings.chatbox.clone();
                 let saved_draft = DraftSettings::from(&settings);
                 self.state.settings = settings;
                 if self.state.draft_settings == saved_draft {
@@ -861,10 +872,18 @@ impl FastHeartApp {
             settings,
             self.heart_rate_tx.subscribe(),
             self.osc_debug_tx.subscribe(),
+            self.chatbox_tx.subscribe(),
             self.event_tx.clone(),
             cancel,
         ));
         self.report_handle = Some(handle);
+    }
+
+    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings, template: Arc<ChatTemplate>) {
+        self.chatbox_tx
+            .send_replace(settings.enabled.then_some(template));
+        self.state.settings.chatbox = settings;
+        self.persist_live_settings();
     }
 
     pub(crate) fn send_osc_parameter_batch(&mut self, parameters: Vec<osc::OscParameter>) {
@@ -1171,7 +1190,6 @@ impl FastHeartApp {
                 self.state.device = DeviceState::Connecting(device_id.clone());
                 self.state.latest_heart_rate = None;
                 self.state.heart_rate_history.clear();
-                self.heart_rate_tx.send_replace(None);
             }
             BleCommand::Disconnect => {
                 if let DeviceState::Connected(device) = &self.state.device {
@@ -1185,10 +1203,9 @@ impl FastHeartApp {
 
         if let Err(error) = self.ble_cmd_tx.try_send(command) {
             self.state.device = previous_device;
-            self.state.latest_heart_rate = previous_latest_heart_rate.clone();
+            self.state.latest_heart_rate = previous_latest_heart_rate;
             self.state.heart_rate_history = previous_heart_rate_history;
             self.pending_user_connect_id = previous_pending_user_connect_id;
-            self.heart_rate_tx.send_replace(previous_latest_heart_rate);
             self.push_log(
                 LogLevel::Warn,
                 i18n::tf(
@@ -1249,11 +1266,29 @@ impl Drop for FastHeartApp {
 async fn run_settings_writer(
     mut requests: mpsc::UnboundedReceiver<PersistRequest>,
     events: mpsc::Sender<AppEvent>,
+    mut persisted_settings: Settings,
 ) {
-    while let Some(request) = requests.recv().await {
+    while let Some(mut request) = requests.recv().await {
+        // Live settings queued during a target save carry the old target until
+        // the UI receives ConfigSaved. Preserve the target already on disk.
+        if !matches!(request.success, PersistSuccess::Config(_)) {
+            request
+                .settings
+                .osc_host
+                .clone_from(&persisted_settings.osc_host);
+            request.settings.osc_port = persisted_settings.osc_port;
+            request
+                .settings
+                .osc_path
+                .clone_from(&persisted_settings.osc_path);
+            request.settings.report_interval_secs = persisted_settings.report_interval_secs;
+        }
         let language = request.settings.language;
         let settings = request.settings.clone();
         let result = tokio::task::spawn_blocking(move || config::save_settings(&settings)).await;
+        if matches!(result, Ok(Ok(()))) {
+            persisted_settings = request.settings;
+        }
         match result {
             Ok(Ok(())) => match request.success {
                 PersistSuccess::Config(settings) => {
