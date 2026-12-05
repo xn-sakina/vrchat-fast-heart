@@ -122,6 +122,7 @@ pub mod keys {
     pub const CHATBOX_EMPTY: &str = "chatbox.empty";
     pub const CHATBOX_TOO_LONG: &str = "chatbox.too_long";
     pub const CHATBOX_INVALID: &str = "chatbox.invalid";
+    pub const CHATBOX_UNAVAILABLE_VARIABLE: &str = "chatbox.unavailable_variable";
     pub const CHATBOX_SEND_FAILED: &str = "chatbox.send_failed";
     pub const UI_LOGS: &str = "ui.logs";
     pub const UI_VERSION: &str = "ui.version";
@@ -391,6 +392,7 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_EMPTY => Some("Enter a message before saving."),
         keys::CHATBOX_TOO_LONG => Some("The message exceeds the character limit."),
         keys::CHATBOX_INVALID => Some("Check the template. Use {{bpm}} for heart rate."),
+        keys::CHATBOX_UNAVAILABLE_VARIABLE => Some("Some variables are unavailable. Please check them."),
         keys::CHATBOX_SEND_FAILED => Some("Failed to send OSC chat text: {error}"),
         keys::UI_LOGS => Some("Logs"),
         keys::UI_VERSION => Some("Version {version}"),
@@ -634,6 +636,7 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_EMPTY => Some("聊天文本不能为空。"),
         keys::CHATBOX_TOO_LONG => Some("聊天文本超出字符上限。"),
         keys::CHATBOX_INVALID => Some("请检查模板格式。使用 {{bpm}} 插入心率。"),
+        keys::CHATBOX_UNAVAILABLE_VARIABLE => Some("有不可用的变量，请检查"),
         keys::CHATBOX_SEND_FAILED => Some("OSC 聊天文本发送失败：{error}"),
         keys::UI_LOGS => Some("日志"),
         keys::UI_VERSION => Some("版本 {version}"),

@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use gpui::{
-    div, point, px, size, AppContext as _, Application, AssetSource, Context, Entity, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, TitlebarOptions, Window,
+    div, point, px, size, AnyView, AppContext as _, Application, AssetSource, Context, Entity,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use gpui_component::{scroll::ScrollbarShow, Root, Theme, ThemeMode};
@@ -66,11 +66,12 @@ struct AppRoot {
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let modal_layer = Root::render_modal_layer(window, cx);
+        let dashboard_style = div().size_full().style().clone();
 
         div()
             .relative()
             .size_full()
-            .child(self.view.clone())
+            .child(AnyView::from(self.view.clone()).cached(dashboard_style))
             .children(modal_layer)
     }
 }
@@ -119,6 +120,7 @@ fn main() -> anyhow::Result<()> {
                 true
             });
             Theme::change(ThemeMode::Light, Some(window), cx);
+            chatbox_editor::apply_chatbox_highlight_color(cx);
             Theme::global_mut(cx).scrollbar_show = ScrollbarShow::Always;
             let view = cx.new(|cx| {
                 app::FastHeartApp::new(window, cx, runtime, activation_rx, shutdown_signal_rx)

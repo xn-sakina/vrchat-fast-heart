@@ -1,9 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, px, relative, AnyElement, App, ClickEvent, Context, Div, Entity, Focusable as _,
-    Hsla, ImageSource, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, Resource, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    WindowControlArea,
+    div, img, px, relative, uniform_list, AnyElement, App, ClickEvent, Context, Div, Entity,
+    Focusable as _, Hsla, ImageSource, InteractiveElement as _, IntoElement,
+    ListHorizontalSizingBehavior, MouseButton, ParentElement as _, Render, Resource, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -33,6 +33,10 @@ pub(crate) const OSC_EDITOR_FONT: &str = if cfg!(target_os = "windows") {
 } else {
     "Menlo"
 };
+
+pub(crate) fn osc_editor(input: &Entity<InputState>) -> TextInput {
+    TextInput::new(input).w_full().h_full().p(px(12.))
+}
 
 pub(crate) fn style_osc_modal(modal: Modal) -> Modal {
     modal.width(px(620.)).gap(px(8.))
@@ -930,16 +934,13 @@ impl FastHeartApp {
                             cx,
                         ))
                         .child(
-                            div().w_full().flex_1().min_h(px(0.)).child(
-                                TextInput::new(&input)
-                                    // TextInput has a dedicated multi-line height API;
-                                    // generic size_full is overridden by its internal
-                                    // multi-line layout.
-                                    .h_full()
-                                    .w_full()
-                                    .text_xs()
-                                    .font_family(OSC_EDITOR_FONT),
-                            ),
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .font_family(OSC_EDITOR_FONT)
+                                .text_xs()
+                                .child(osc_editor(&input).text_xs()),
                         )
                         .child(
                             div()
@@ -1044,9 +1045,41 @@ impl FastHeartApp {
 
     fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.log_should_scroll_to_bottom {
-            self.log_scroll_handle.scroll_to_bottom();
+            self.log_scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .scroll_to_bottom();
             self.log_should_scroll_to_bottom = false;
         }
+        let view = cx.entity();
+        let mut log_list = uniform_list(
+            "log-list-scroll",
+            self.state.logs.len(),
+            move |range, _, cx| {
+                view.read(cx)
+                    .state
+                    .logs
+                    .iter()
+                    .skip(range.start)
+                    .take(range.len())
+                    .map(|entry| {
+                        div()
+                            .w_full()
+                            .min_w(px(820.))
+                            .h(px(24.))
+                            .pl_3()
+                            .pr_4()
+                            .child(render_log_entry(entry, cx))
+                    })
+                    .collect()
+            },
+        )
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(self.log_scroll_handle.clone())
+        .size_full()
+        .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation());
+        log_list.style().scrollbar_width = Some(px(12.).into());
 
         panel(cx)
             .child(section_heading(
@@ -1063,37 +1096,14 @@ impl FastHeartApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded_md()
-                    .child(
-                        div()
-                            .id("log-list-scroll")
-                            .size_full()
-                            .track_scroll(&self.log_scroll_handle)
-                            .overflow_scroll()
-                            .scrollbar_width(px(12.))
-                            .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
-                            .child(
-                                v_flex()
-                                    .id("log-list-content")
-                                    .gap_1()
-                                    .p_3()
-                                    .pr_4()
-                                    .pb_4()
-                                    .min_w(px(820.))
-                                    .children(
-                                        self.state
-                                            .logs
-                                            .iter()
-                                            .map(|entry| render_log_entry(entry, cx)),
-                                    ),
-                            ),
-                    )
+                    .child(div().size_full().py_3().child(log_list))
                     .child(
                         div()
                             .absolute()
-                            .top_0()
+                            .top(px(12.))
                             .left_0()
                             .right_0()
-                            .bottom_0()
+                            .bottom(px(12.))
                             .child(Scrollbar::both(
                                 &self.log_scrollbar_state,
                                 &self.log_scroll_handle,
@@ -1105,8 +1115,6 @@ impl FastHeartApp {
 
 impl Render for FastHeartApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drain_events();
-
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -1539,7 +1547,7 @@ fn config_inline_message(
         .child(message)
 }
 
-fn render_log_entry(entry: &LogEntry, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
+fn render_log_entry(entry: &LogEntry, cx: &App) -> impl IntoElement {
     let level_color = match entry.level {
         LogLevel::Info => cx.theme().foreground,
         LogLevel::Warn => cx.theme().yellow,

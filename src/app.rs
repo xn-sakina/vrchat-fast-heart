@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{px, AppContext as _, Context, Entity, ScrollHandle, Window};
+use gpui::{px, AppContext as _, Context, Entity, ScrollHandle, UniformListScrollHandle, Window};
 use gpui_component::{
     input::{InputEvent, InputState},
     scroll::ScrollbarState,
+    ContextModal as _,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -25,9 +26,7 @@ use crate::osc;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const BATCH_OSC_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// UI refresh tick. Kept at 60 fps so the heart-rate chart's value transition
-/// animation stays smooth; the cost is a small constant redraw while the
-/// window is open, which is acceptable for this kind of utility.
+/// Poll background events and keep the dashboard chart moving when uncovered.
 const UI_TICK: Duration = Duration::from_millis(16);
 const EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -229,13 +228,14 @@ pub struct FastHeartApp {
     pub(crate) port_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
+    pub(crate) next_chatbox_input: Option<Entity<InputState>>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
     pub(crate) main_scrollbar_state: ScrollbarState,
     pub(crate) device_scroll_handle: ScrollHandle,
     pub(crate) device_scrollbar_state: ScrollbarState,
-    pub(crate) log_scroll_handle: ScrollHandle,
+    pub(crate) log_scroll_handle: UniformListScrollHandle,
     pub(crate) log_scrollbar_state: ScrollbarState,
     pub(crate) log_should_scroll_to_bottom: bool,
     pending_user_connect_id: Option<String>,
@@ -336,6 +336,11 @@ impl FastHeartApp {
                 .placeholder("{\n  \"/avatar/parameters/Example\": true\n}")
                 .default_value(settings.debug_osc_json.clone())
         });
+        let next_chatbox_input = Some(crate::chatbox_editor::new_chatbox_input(
+            settings.chatbox.template.clone(),
+            window,
+            cx,
+        ));
         let mut _subscriptions = vec![
             subscribe_input(cx, window, &host_input, |this, value| {
                 this.state.draft_settings.osc_host = value;
@@ -353,10 +358,9 @@ impl FastHeartApp {
                 if matches!(event, InputEvent::Change) {
                     this.state.settings.debug_osc_json =
                         subscribed_batch_osc_input.read(cx).value().to_string();
-                    if !this.batch_osc_sending {
-                        this.batch_osc_feedback = None;
+                    if !this.batch_osc_sending && this.batch_osc_feedback.take().is_some() {
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }
         }));
@@ -373,33 +377,34 @@ impl FastHeartApp {
             smol::Timer::after(UI_TICK).await;
             let activate_requested = drain_activation_requests(&activation_rx);
             let quit_requested = drain_signal_requests(&shutdown_signal_rx);
-            if activate_requested {
-                let _ = cx.update_window(window_handle, |_, window, _cx| {
+            let updated = cx.update_window(window_handle, |_, window, cx| {
+                if activate_requested {
                     window.activate_window();
-                });
-            }
-            if this
-                .update(cx, |this, cx| {
+                }
+                let modal_open = window.has_active_modal(cx);
+                this.update(cx, |this, cx| {
                     if activate_requested {
                         this.push_log_key(LogLevel::Info, i18n::keys::LOG_DUPLICATE_LAUNCH_FOCUS);
                     }
-                    this.drain_events();
+                    let modal_changed = this.drain_events();
                     if quit_requested {
                         this.push_log_key(LogLevel::Info, i18n::keys::LOG_QUIT_SIGNAL_CLEANUP);
                         this.shutdown();
                         cx.quit();
                         return;
                     }
-                    cx.notify();
+                    if !modal_open || modal_changed || activate_requested {
+                        cx.notify();
+                    }
                 })
-                .is_err()
-            {
+            });
+            if !matches!(updated, Ok(Ok(()))) {
                 break;
             }
         })
         .detach();
 
-        Self {
+        let mut app = Self {
             runtime,
             state,
             event_rx,
@@ -423,26 +428,37 @@ impl FastHeartApp {
             port_input,
             path_input,
             batch_osc_input,
+            next_chatbox_input,
             batch_osc_feedback: None,
             batch_osc_sending: false,
             main_scroll_handle: ScrollHandle::new(),
             main_scrollbar_state: ScrollbarState::default(),
             device_scroll_handle: ScrollHandle::new(),
             device_scrollbar_state: ScrollbarState::default(),
-            log_scroll_handle: ScrollHandle::new(),
+            log_scroll_handle: UniformListScrollHandle::new(),
             log_scrollbar_state: ScrollbarState::default(),
             log_should_scroll_to_bottom: true,
             pending_user_connect_id: None,
             _subscriptions,
-        }
+        };
+        app.recompute_config_state();
+        app
     }
 
-    pub(crate) fn drain_events(&mut self) {
+    // Keep processing events while a modal is open. Only invalidate the window
+    // for events that can change the controls in the OSC debug modal.
+    fn drain_events(&mut self) -> bool {
+        let mut modal_changed = false;
         while let Ok(event) = self.event_rx.try_recv() {
+            modal_changed |= matches!(
+                event,
+                AppEvent::OscBatchSent { .. }
+                    | AppEvent::OscBatchSendFailed(_)
+                    | AppEvent::ConfigSaved(_)
+            );
             self.apply_event(event);
         }
-
-        self.recompute_config_state();
+        modal_changed
     }
 
     fn apply_event(&mut self, event: AppEvent) {
@@ -1248,12 +1264,13 @@ impl FastHeartApp {
     }
 
     fn log_is_at_bottom(&self) -> bool {
-        let max_offset = self.log_scroll_handle.max_offset();
+        let scroll = self.log_scroll_handle.0.borrow();
+        let max_offset = scroll.base_handle.max_offset();
         if max_offset.height <= px(1.) {
             return true;
         }
 
-        (self.log_scroll_handle.offset().y + max_offset.height).abs() <= px(8.)
+        (scroll.base_handle.offset().y + max_offset.height).abs() <= px(8.)
     }
 }
 
