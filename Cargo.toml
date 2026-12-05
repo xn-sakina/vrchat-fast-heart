@@ -20,7 +20,7 @@ btleplug = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 gpui = "0.2.0"
-gpui-component = { git = "https://github.com/longbridge/gpui-component", tag = "v0.2.0" }
+gpui-component = { path = "vendor/gpui-component/crates/ui" }
 handlebars = { version = "6.4", default-features = false }
 rosc = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

@@ -2424,7 +2424,6 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.2.0"
-source = "git+https://github.com/longbridge/gpui-component?tag=v0.2.0#ca9d5b77e2f768b0f911999ee43c0b5e9104edc1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2462,7 +2461,6 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.2.0"
-source = "git+https://github.com/longbridge/gpui-component?tag=v0.2.0#ca9d5b77e2f768b0f911999ee43c0b5e9104edc1"
 dependencies = [
  "proc-macro2",
  "quote",

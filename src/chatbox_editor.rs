@@ -218,7 +218,7 @@ impl FastHeartApp {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(116.))
+                                        .h(px(121.))
                                         .flex_none()
                                         .font_family(OSC_EDITOR_FONT)
                                         .text_sm()
@@ -246,7 +246,7 @@ impl FastHeartApp {
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
-                                        .text_xs()
+                                        .text_sm()
                                         .child(div().flex_1().when_some(
                                             message,
                                             |div, (key, color)| {
@@ -304,7 +304,7 @@ impl FastHeartApp {
 
 fn field_label(label: &str, cx: &App) -> gpui::Div {
     div()
-        .text_xs()
+        .text_sm()
         .font_semibold()
         .text_color(cx.theme().foreground)
         .child(label.to_owned())
