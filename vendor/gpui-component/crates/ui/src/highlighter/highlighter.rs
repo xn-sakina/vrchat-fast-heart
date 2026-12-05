@@ -1,10 +1,11 @@
+// Local changes to pass the exact text of each capture to query predicates. See PATCHES.md.
 use crate::highlighter::{HighlightTheme, LanguageRegistry};
 use crate::input::RopeExt;
 
 use anyhow::{anyhow, Context, Result};
 use gpui::{HighlightStyle, SharedString};
 
-use ropey::{ChunkCursor, Rope};
+use ropey::{iter::Chunks, Rope};
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
@@ -12,7 +13,7 @@ use std::{
 };
 use sum_tree::Bias;
 use tree_sitter::{
-    InputEdit, Node, Parser, Point, Query, QueryCursor, QueryMatch, StreamingIterator, Tree,
+    InputEdit, Node, Parser, Query, QueryCursor, QueryMatch, StreamingIterator, Tree,
 };
 
 /// A syntax highlighter that supports incremental parsing, multiline text,
@@ -42,36 +43,12 @@ pub struct SyntaxHighlighter {
 }
 
 struct TextProvider<'a>(&'a Rope);
-struct ByteChunks<'a> {
-    cursor: ChunkCursor<'a>,
-    end: usize,
-}
+
 impl<'a> tree_sitter::TextProvider<&'a [u8]> for TextProvider<'a> {
-    type I = ByteChunks<'a>;
+    type I = std::iter::Map<Chunks<'a>, fn(&'a str) -> &'a [u8]>;
 
-    fn text(&mut self, node: tree_sitter::Node) -> Self::I {
-        let range = node.byte_range();
-        let cursor = self.0.chunk_cursor_at(range.start);
-
-        ByteChunks {
-            cursor,
-            end: range.end,
-        }
-    }
-}
-
-impl<'a> Iterator for ByteChunks<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let cursor = &mut self.cursor;
-        let end = self.end;
-
-        if cursor.next() && cursor.byte_offset() < end {
-            Some(cursor.chunk().as_bytes())
-        } else {
-            None
-        }
+    fn text(&mut self, node: Node) -> Self::I {
+        self.0.slice(node.byte_range()).chunks().map(str::as_bytes)
     }
 }
 
@@ -309,28 +286,16 @@ impl SyntaxHighlighter {
         self.text.len() == 0
     }
 
-    /// Highlight the given text, returning a map from byte ranges to highlight captures.
-    ///
-    /// Uses incremental parsing by `edit` to efficiently update the highlighter's state.
+    /// Update the parsed text, reusing the previous tree when an edit is supplied.
     pub fn update(&mut self, edit: Option<InputEdit>, text: &Rope) {
         if self.text.eq(text) {
             return;
         }
 
-        let edit = edit.unwrap_or(InputEdit {
-            start_byte: 0,
-            old_end_byte: 0,
-            new_end_byte: text.len(),
-            start_position: Point::new(0, 0),
-            old_end_position: Point::new(0, 0),
-            new_end_position: Point::new(0, 0),
+        let old_tree = self.tree.take().zip(edit).map(|(mut tree, edit)| {
+            tree.edit(&edit);
+            tree
         });
-
-        let mut old_tree = self
-            .tree
-            .take()
-            .unwrap_or(self.parser.parse("", None).unwrap());
-        old_tree.edit(&edit);
 
         let new_tree = self.parser.parse_with_options(
             &mut move |offset, _| {
@@ -341,7 +306,7 @@ impl SyntaxHighlighter {
                     &chunk[offset - chunk_byte_ix..]
                 }
             },
-            Some(&old_tree),
+            old_tree.as_ref(),
             None,
         );
 
@@ -351,6 +316,24 @@ impl SyntaxHighlighter {
 
         self.tree = Some(new_tree);
         self.text = text.clone();
+    }
+
+    pub(crate) fn update_after_edit(
+        &mut self,
+        range: &Range<usize>,
+        inserted_len: usize,
+        text: &Rope,
+    ) {
+        let new_end = range.start + inserted_len;
+        let edit = InputEdit {
+            start_byte: range.start,
+            old_end_byte: range.end,
+            new_end_byte: new_end,
+            start_position: self.text.offset_to_point(range.start),
+            old_end_position: self.text.offset_to_point(range.end),
+            new_end_position: text.offset_to_point(new_end),
+        };
+        self.update(Some(edit), text);
     }
 
     /// Match the visible ranges of nodes in the Tree for highlighting.
@@ -730,6 +713,60 @@ mod tests {
 
     use super::*;
     use crate::Colorize as _;
+
+    #[test]
+    fn text_predicates_use_the_entire_capture() {
+        let language = tree_sitter_json::LANGUAGE.into();
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let query = Query::new(
+            &language,
+            r#"((string_content) @text (#match? @text "^start.*end$"))"#,
+        )
+        .unwrap();
+
+        for value in [
+            "start心率end".to_owned(),
+            format!("start{}end", "心率".repeat(1024)),
+        ] {
+            let source = format!(r#"["prefix", "{value}", "suffix"]"#);
+            let tree = parser.parse(&source, None).unwrap();
+            let rope = Rope::from(source.as_str());
+            let mut cursor = QueryCursor::new();
+            let mut matches = cursor.matches(&query, tree.root_node(), TextProvider(&rope));
+            let matched = matches.next().unwrap();
+            assert_eq!(
+                &source[matched.captures[0].node.byte_range()],
+                value.as_str()
+            );
+            assert!(matches.next().is_none());
+        }
+    }
+
+    #[test]
+    fn shrinking_unicode_text_updates_capture_positions() {
+        let original = "[\n\"旧内容\",\n\"需要删除\",\n\"target\"]";
+        let range = 0..original.find("\"target\"").unwrap();
+        let mut rope = Rope::from(original);
+        let mut highlighter = SyntaxHighlighter::new("json");
+        highlighter.update(None, &rope);
+        rope.replace(range.clone(), "[");
+        highlighter.update_after_edit(&range, 1, &rope);
+
+        let query = Query::new(
+            &tree_sitter_json::LANGUAGE.into(),
+            r#"((string_content) @text (#eq? @text "target"))"#,
+        )
+        .unwrap();
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(
+            &query,
+            highlighter.tree.as_ref().unwrap().root_node(),
+            TextProvider(&rope),
+        );
+        assert_eq!(matches.next().unwrap().captures[0].node.byte_range(), 2..8);
+        assert!(matches.next().is_none());
+    }
 
     fn color_style(color: Hsla) -> HighlightStyle {
         let mut style = HighlightStyle::default();

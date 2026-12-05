@@ -2,8 +2,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, px, relative, uniform_list, AnyElement, App, ClickEvent, Context, Div, Entity,
     Focusable as _, Hsla, ImageSource, InteractiveElement as _, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, ParentElement as _, Render, Resource, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    ListHorizontalSizingBehavior, MouseButton, ParentElement as _, Pixels, Render, Resource,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -33,20 +33,21 @@ pub(crate) const OSC_EDITOR_FONT: &str = if cfg!(target_os = "windows") {
 } else {
     "Menlo"
 };
+const OSC_MODAL_GAP: Pixels = px(8.);
 
 pub(crate) fn osc_editor(input: &Entity<InputState>) -> TextInput {
     TextInput::new(input).w_full().h_full().p(px(12.))
 }
 
 pub(crate) fn style_osc_modal(modal: Modal) -> Modal {
-    modal.width(px(620.)).gap(px(8.))
+    modal.width(px(620.)).gap(OSC_MODAL_GAP)
 }
 
 pub(crate) fn osc_modal_description(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
-        .mb(px(8.))
+        .mb(OSC_MODAL_GAP)
         .child(text.into())
 }
 
