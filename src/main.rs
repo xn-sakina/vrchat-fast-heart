@@ -100,8 +100,14 @@ fn main() -> anyhow::Result<()> {
         gpui_component::init(cx);
         chatbox_editor::prepare_highlighting();
 
+        let window_height = cx
+            .primary_display()
+            .map_or(gui::PREFERRED_WINDOW_HEIGHT, |display| {
+                // Display bounds include the system bars, so leave room for them.
+                gui::PREFERRED_WINDOW_HEIGHT.min(display.bounds().size.height - px(64.))
+            });
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(980.), px(720.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(980.), window_height), cx)),
             titlebar: Some(TitlebarOptions {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(16.), px(16.))),

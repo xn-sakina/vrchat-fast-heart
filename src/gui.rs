@@ -28,6 +28,8 @@ use crate::heart_chart::{HeartRateChart, HeartRateChartColors};
 use crate::i18n::{self, LANGUAGE_OPTIONS};
 use crate::log_buffer::{LogEntry, LogLevel};
 
+pub(crate) const PREFERRED_WINDOW_HEIGHT: Pixels = px(802.);
+
 pub(crate) const OSC_EDITOR_FONT: &str = if cfg!(target_os = "windows") {
     "Consolas"
 } else {
@@ -202,7 +204,7 @@ impl FastHeartApp {
             }))
     }
 
-    fn render_device_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_device_panel(&self, list_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let can_change_device = !self.report_locks_ui()
             && !self.state.shutting_down
             && self.bluetooth_is_available()
@@ -266,7 +268,7 @@ impl FastHeartApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(i18n::t(self.lang(), i18n::keys::UI_DISCOVERED_DEVICES)),
             )
-            .child(self.render_device_list(can_change_device, cx))
+            .child(self.render_device_list(can_change_device, list_height, cx))
     }
 
     /// Renders the current device / bluetooth connection status with a colored
@@ -357,6 +359,7 @@ impl FastHeartApp {
     fn render_device_list(
         &self,
         can_change_device: bool,
+        height: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lock_message = self.device_list_lock_message();
@@ -456,8 +459,8 @@ impl FastHeartApp {
 
         div()
             .relative()
-            .h(px(280.))
-            .max_h(px(280.))
+            .h(height)
+            .flex_grow()
             .overflow_hidden()
             .border_1()
             .border_color(cx.theme().border)
@@ -531,7 +534,7 @@ impl FastHeartApp {
         None
     }
 
-    fn render_heart_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_heart_panel(&self, chart_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let is_fresh = self
             .state
             .latest_heart_rate
@@ -576,11 +579,11 @@ impl FastHeartApp {
                 v_flex()
                     .w_full()
                     .flex_1()
-                    .min_h(px(140.))
+                    .min_h(px(128.))
                     .items_center()
                     .justify_center()
-                    .py_3()
-                    .gap_4()
+                    .py_2()
+                    .gap_3()
                     .child(
                         v_flex()
                             .items_center()
@@ -642,10 +645,10 @@ impl FastHeartApp {
                         ),
                     ),
             )
-            .child(self.render_heart_rate_graph(cx))
+            .child(self.render_heart_rate_graph(chart_height, cx))
     }
 
-    fn render_heart_rate_graph(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_heart_rate_graph(&self, height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let chart = HeartRateChart::new(
             self.state.heart_rate_history.iter().cloned().collect(),
             HeartRateChartColors {
@@ -686,7 +689,6 @@ impl FastHeartApp {
 
         v_flex()
             .w_full()
-            .mt_2()
             .gap_2()
             .child(
                 h_flex()
@@ -743,7 +745,7 @@ impl FastHeartApp {
             .child(
                 div()
                     .w_full()
-                    .h(px(150.))
+                    .h(height)
                     .overflow_hidden()
                     .rounded_lg()
                     .bg(cx.theme().muted.opacity(0.5))
@@ -1044,7 +1046,7 @@ impl FastHeartApp {
         blur_on_out(group).into_any_element()
     }
 
-    fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_logs(&mut self, height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         if self.log_should_scroll_to_bottom {
             self.log_scroll_handle
                 .0
@@ -1083,6 +1085,7 @@ impl FastHeartApp {
         log_list.style().scrollbar_width = Some(px(12.).into());
 
         panel(cx)
+            .h_full()
             .child(section_heading(
                 i18n::t(self.lang(), i18n::keys::UI_LOGS),
                 cx,
@@ -1090,8 +1093,8 @@ impl FastHeartApp {
             .child(
                 div()
                     .relative()
-                    .h(px(240.))
-                    .max_h(px(240.))
+                    .h(height)
+                    .flex_grow()
                     .overflow_hidden()
                     .bg(cx.theme().muted.opacity(0.5))
                     .border_1()
@@ -1115,7 +1118,16 @@ impl FastHeartApp {
 }
 
 impl Render for FastHeartApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height_range = PREFERRED_WINDOW_HEIGHT - px(736.);
+        let compression = ((PREFERRED_WINDOW_HEIGHT - window.viewport_size().height)
+            / height_range)
+            .clamp(0., 1.);
+        let spacing = px(16. - 4. * compression);
+        let device_list_height = px(224. - 48. * compression);
+        let chart_height = px(136. - 24. * compression);
+        let log_list_height = px(239. - 23. * compression);
+
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -1133,36 +1145,30 @@ impl Render for FastHeartApp {
                             .size_full()
                             .track_scroll(&self.main_scroll_handle)
                             .overflow_y_scroll()
-                            .scrollbar_width(px(12.))
                             .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
                             .child(
-                                v_flex()
+                                div()
+                                    .grid()
+                                    .grid_cols(2)
                                     .w_full()
                                     .min_w(px(820.))
-                                    .p_4()
-                                    .pb_8()
-                                    .gap_4()
+                                    .p(spacing)
+                                    .gap(spacing)
+                                    .child(
+                                        div().min_w(px(0.)).child(
+                                            self.render_device_panel(device_list_height, cx),
+                                        ),
+                                    )
                                     .child(
                                         div()
-                                            .grid()
-                                            .grid_cols(2)
-                                            .gap_4()
-                                            .child(
-                                                div()
-                                                    .min_w(px(0.))
-                                                    .child(self.render_device_panel(cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w(px(0.))
-                                                    .child(self.render_heart_panel(cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w(px(0.))
-                                                    .child(self.render_config_panel(cx)),
-                                            )
-                                            .child(div().min_w(px(0.)).child(self.render_logs(cx))),
+                                            .min_w(px(0.))
+                                            .child(self.render_heart_panel(chart_height, cx)),
+                                    )
+                                    .child(div().min_w(px(0.)).child(self.render_config_panel(cx)))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .child(self.render_logs(log_list_height, cx)),
                                     ),
                             ),
                     )
