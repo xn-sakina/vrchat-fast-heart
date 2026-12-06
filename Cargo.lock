@@ -6789,11 +6789,13 @@ dependencies = [
  "anyhow",
  "btleplug",
  "chrono",
+ "core-graphics 0.24.0",
  "embed-resource",
  "futures",
  "gpui",
  "gpui-component",
  "handlebars",
+ "image",
  "reqwest",
  "rosc",
  "serde",
@@ -6809,6 +6811,7 @@ dependencies = [
  "tree-sitter-handlebars",
  "uuid",
  "windows 0.58.0",
+ "zed-font-kit",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@
 
 mod app;
 mod ble;
+mod bpm_value;
 mod chatbox;
 mod chatbox_editor;
 mod config;

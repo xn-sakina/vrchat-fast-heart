@@ -23,6 +23,7 @@ use crate::app::{
     ReportState,
 };
 use crate::ble::BleCommand;
+use crate::bpm_value::bpm_value;
 use crate::config::REPORT_INTERVAL_OPTIONS_SECS;
 use crate::heart_chart::{HeartRateChart, HeartRateChartColors};
 use crate::i18n::{self, LANGUAGE_OPTIONS};
@@ -36,6 +37,7 @@ pub(crate) const OSC_EDITOR_FONT: &str = if cfg!(target_os = "windows") {
     "Menlo"
 };
 const OSC_MODAL_GAP: Pixels = px(8.);
+const LOG_SCROLLBAR_WIDTH: Pixels = px(12.);
 
 pub(crate) fn osc_editor(input: &Entity<InputState>) -> TextInput {
     TextInput::new(input).w_full().h_full().p(px(12.))
@@ -534,7 +536,12 @@ impl FastHeartApp {
         None
     }
 
-    fn render_heart_panel(&self, chart_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_heart_panel(
+        &self,
+        chart_height: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_fresh = self
             .state
             .latest_heart_rate
@@ -592,14 +599,7 @@ impl FastHeartApp {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(44.))
-                                            .font_semibold()
-                                            .line_height(relative(1.0))
-                                            .text_color(color)
-                                            .child(text),
-                                    )
+                                    .child(bpm_value(text, color, window, cx))
                                     .child(
                                         div()
                                             .text_sm()
@@ -1082,7 +1082,7 @@ impl FastHeartApp {
         .track_scroll(self.log_scroll_handle.clone())
         .size_full()
         .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation());
-        log_list.style().scrollbar_width = Some(px(12.).into());
+        log_list.style().scrollbar_width = Some(LOG_SCROLLBAR_WIDTH.into());
 
         panel(cx)
             .h_full()
@@ -1100,15 +1100,27 @@ impl FastHeartApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded_md()
-                    .child(div().size_full().py_3().child(log_list))
+                    .child(div().size_full().py(LOG_SCROLLBAR_WIDTH).child(log_list))
                     .child(
                         div()
                             .absolute()
-                            .top(px(12.))
+                            .top(LOG_SCROLLBAR_WIDTH)
                             .left_0()
                             .right_0()
-                            .bottom(px(12.))
-                            .child(Scrollbar::both(
+                            .bottom(LOG_SCROLLBAR_WIDTH)
+                            .child(Scrollbar::vertical(
+                                &self.log_scrollbar_state,
+                                &self.log_scroll_handle,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(LOG_SCROLLBAR_WIDTH)
+                            .child(Scrollbar::horizontal(
                                 &self.log_scrollbar_state,
                                 &self.log_scroll_handle,
                             )),
@@ -1159,11 +1171,11 @@ impl Render for FastHeartApp {
                                             self.render_device_panel(device_list_height, cx),
                                         ),
                                     )
-                                    .child(
-                                        div()
-                                            .min_w(px(0.))
-                                            .child(self.render_heart_panel(chart_height, cx)),
-                                    )
+                                    .child(div().min_w(px(0.)).child(self.render_heart_panel(
+                                        chart_height,
+                                        window,
+                                        cx,
+                                    )))
                                     .child(div().min_w(px(0.)).child(self.render_config_panel(cx)))
                                     .child(
                                         div()

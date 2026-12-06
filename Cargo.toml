@@ -37,6 +37,11 @@ tree-sitter = "0.25"
 tree-sitter-handlebars = "0.1"
 uuid = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.24"
+font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
+image = { version = "0.25", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_System_Power"] }
 
