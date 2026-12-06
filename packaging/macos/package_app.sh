@@ -17,6 +17,7 @@ cargo build --release --bin vrchat-fast-heart
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${ROOT_DIR}/target/release/vrchat-fast-heart" "${MACOS_DIR}/vrchat-fast-heart"
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${CONTENTS_DIR}/Info.plist"
+cp "${ROOT_DIR}/assets/chatbox-editor/third-party.LICENSE" "${RESOURCES_DIR}/chatbox-third-party.LICENSE"
 chmod +x "${MACOS_DIR}/vrchat-fast-heart"
 
 if command -v rsvg-convert >/dev/null 2>&1; then

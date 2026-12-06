@@ -272,6 +272,9 @@ impl FastHeartApp {
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
         let chatbox_template = ChatboxProgram::from_settings(&settings.chatbox);
+        if let Some(program) = &chatbox_template {
+            program.prepare(&runtime);
+        }
         let (chatbox_tx, _) = watch::channel(chatbox_template);
         let shutdown = CancellationToken::new();
 
@@ -887,8 +890,22 @@ impl FastHeartApp {
     }
 
     pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings) {
-        let template = ChatboxProgram::from_settings(&settings);
-        self.chatbox_tx.send_replace(template);
+        let previous = &self.state.settings.chatbox;
+        let source_changed = if settings.code_mode {
+            previous.code != settings.code
+        } else {
+            previous.template != settings.template
+        };
+        if previous.enabled != settings.enabled
+            || previous.code_mode != settings.code_mode
+            || source_changed
+        {
+            let program = ChatboxProgram::from_settings(&settings);
+            if let Some(program) = &program {
+                program.prepare(&self.runtime);
+            }
+            self.chatbox_tx.send_replace(program);
+        }
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
     }

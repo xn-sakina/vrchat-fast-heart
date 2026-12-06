@@ -18,6 +18,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
     Copy-Item -Force -Path (Join-Path $RootDir "target\release\$ExeName") -Destination (Join-Path $AppDir $ExeName)
+    Copy-Item -Force -Path (Join-Path $RootDir "assets\chatbox-editor\third-party.LICENSE") -Destination (Join-Path $AppDir "chatbox-third-party.LICENSE")
 
     Write-Host "Created $AppDir"
 }

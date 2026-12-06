@@ -5,6 +5,8 @@ mod ble;
 mod bpm_value;
 mod chatbox;
 mod chatbox_editor;
+mod chatbox_script;
+mod chatbox_web_editor;
 mod config;
 mod gui;
 mod heart_chart;

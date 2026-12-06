@@ -2,22 +2,17 @@ use std::{
     num::NonZeroU16,
     ops::Range,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
 };
 
 use handlebars::{template::TemplateElement, Handlebars, RenderError, Template};
-use rquickjs::{Array, CatchResultExt, Context, Function, Object, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
-use crate::heart_rate::HeartRateSnapshot;
+use crate::{chatbox_script::Script, heart_rate::HeartRateSnapshot};
 
 pub const MAX_LENGTH: usize = 144;
 pub(crate) const MAX_CODE_BYTES: usize = 32 * 1024;
-const SCRIPT_TIME_LIMIT: Duration = Duration::from_millis(50);
-const SCRIPT_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
-const SCRIPT_STACK_LIMIT: usize = 256 * 1024;
 const DEFAULT_TEMPLATE: &str = "♡ {{bpm}}";
 const TEMPLATE_NAME: &str = "chatbox";
 const BPM_VARIABLE: &str = "bpm";
@@ -56,18 +51,29 @@ fn default_code() -> String {
 
 pub(crate) enum ChatboxProgram {
     Template(Box<ChatTemplate>),
-    Code(Arc<str>),
+    Code(Arc<Script>),
 }
 
 impl ChatboxProgram {
     pub(crate) fn from_settings(settings: &ChatboxSettings) -> Option<Arc<Self>> {
         settings.enabled.then(|| {
             Arc::new(if settings.code_mode {
-                Self::Code(Arc::from(settings.code.as_str()))
+                Self::Code(Arc::new(Script::new(&settings.code)))
             } else {
                 Self::Template(Box::new(ChatTemplate::compile(&settings.template)))
             })
         })
+    }
+
+    pub(crate) fn prepare(&self, runtime: &tokio::runtime::Runtime) {
+        if let Self::Code(script) = self {
+            let script = Arc::downgrade(script);
+            runtime.spawn_blocking(move || {
+                if let Some(script) = script.upgrade() {
+                    script.prepare();
+                }
+            });
+        }
     }
 
     pub(crate) async fn render(
@@ -77,47 +83,15 @@ impl ChatboxProgram {
     ) -> anyhow::Result<String> {
         match self {
             Self::Template(template) => Ok(template.render(bpm)?),
-            Self::Code(source) => {
-                let source = source.clone();
+            Self::Code(script) => {
+                let script = Arc::clone(script);
                 tokio::task::spawn_blocking(move || {
-                    render_code(&source, bpm.get(), snapshot.bpm_history())
+                    script.render(bpm.get(), snapshot.bpm_history())
                 })
                 .await?
             }
         }
     }
-}
-
-fn render_code(source: &str, bpm: u16, bpm_history: &[u16]) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        source.len() <= MAX_CODE_BYTES,
-        "JavaScript source exceeds 32 KiB"
-    );
-    let runtime = Runtime::new()?;
-    runtime.set_memory_limit(SCRIPT_MEMORY_LIMIT);
-    runtime.set_max_stack_size(SCRIPT_STACK_LIMIT);
-    let context = Context::full(&runtime)?;
-    let deadline = Instant::now() + SCRIPT_TIME_LIMIT;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-
-    let output = context.with(|ctx| {
-        let result = (|| {
-            let render: Function = ctx.eval(format!("{source}\n;render"))?;
-            let inputs = Object::new(ctx.clone())?;
-            let history = Array::new(ctx.clone())?;
-            for (index, &sample) in bpm_history.iter().enumerate() {
-                history.set(index, sample)?;
-            }
-            inputs.set("bpm", bpm)?;
-            inputs.set("bpm_history", history)?;
-            render.call::<_, String>((inputs,))
-        })();
-        result.catch(&ctx).map_err(|error| {
-            anyhow::Error::msg(error.to_string().chars().take(512).collect::<String>())
-        })
-    });
-    anyhow::ensure!(Instant::now() < deadline, "JavaScript execution timed out");
-    output.map(limit_message)
 }
 
 pub struct ChatTemplate(Handlebars<'static>);
@@ -147,21 +121,20 @@ impl ChatTemplate {
     pub fn render(&self, bpm: NonZeroU16) -> Result<String, RenderError> {
         self.0
             .render(TEMPLATE_NAME, &json!({ (BPM_VARIABLE): bpm.get() }))
-            .map(limit_message)
+            .map(|s| limit_chars(s.chars()))
     }
 }
 
-fn limit_message(mut message: String) -> String {
+pub(crate) fn limit_chars(chars: impl Iterator<Item = char>) -> String {
     // Keep the wire payload within VRChat's length limit and OSC's string format.
     let mut length = 0;
-    message.retain(|ch| {
-        if ch == '\0' {
-            return false;
-        }
-        length += ch.len_utf16();
-        length <= MAX_LENGTH
-    });
-    message
+    chars
+        .filter(|&ch| ch != '\0')
+        .take_while(|ch| {
+            length += ch.len_utf16();
+            length <= MAX_LENGTH
+        })
+        .collect()
 }
 
 pub fn character_count(source: &str) -> usize {
@@ -273,6 +246,10 @@ fn highlight_query() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_code(source: &str, bpm: u16, history: &[u16]) -> anyhow::Result<String> {
+        Script::new(source).render(bpm, history)
+    }
 
     #[test]
     fn renders_repeated_bpm_and_preserves_multiline_text() {

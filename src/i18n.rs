@@ -119,8 +119,8 @@ pub mod keys {
     pub const CHATBOX_TEXT: &str = "chatbox.text";
     pub const CHATBOX_CODE_MODE: &str = "chatbox.code_mode";
     pub const CHATBOX_CODE: &str = "chatbox.code";
-    pub const CHATBOX_CODE_HINT: &str = "chatbox.code_hint";
     pub const CHATBOX_CODE_EMPTY: &str = "chatbox.code_empty";
+    pub const CHATBOX_CODE_READ_FAILED: &str = "chatbox.code_read_failed";
     pub const CHATBOX_CODE_TOO_LONG: &str = "chatbox.code_too_long";
     pub const CHATBOX_CANCEL: &str = "chatbox.cancel";
     pub const CHATBOX_SAVE: &str = "chatbox.save";
@@ -393,8 +393,8 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TEXT => Some("Chat text"),
         keys::CHATBOX_CODE_MODE => Some("Run code"),
         keys::CHATBOX_CODE => Some("JavaScript"),
-        keys::CHATBOX_CODE_HINT => Some("Return text from render({ bpm, bpm_history }). History includes the latest {count} samples, oldest first. Output limit: {limit}."),
         keys::CHATBOX_CODE_EMPTY => Some("Enter JavaScript before saving."),
+        keys::CHATBOX_CODE_READ_FAILED => Some("Could not read the editor. Try saving again."),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript source exceeds 32 KiB."),
         keys::CHATBOX_CANCEL => Some("Cancel"),
         keys::CHATBOX_SAVE => Some("Save"),
@@ -641,8 +641,8 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TEXT => Some("聊天文本"),
         keys::CHATBOX_CODE_MODE => Some("运行代码模式"),
         keys::CHATBOX_CODE => Some("JavaScript"),
-        keys::CHATBOX_CODE_HINT => Some("由 render({ bpm, bpm_history }) 返回文本。历史最多包含最近 {count} 笔样本，从旧到新。输出上限为 {limit}。"),
         keys::CHATBOX_CODE_EMPTY => Some("请输入 JavaScript 代码。"),
+        keys::CHATBOX_CODE_READ_FAILED => Some("暂时无法读取编辑器，请再次保存。"),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript 源码超出 32 KiB。"),
         keys::CHATBOX_CANCEL => Some("取消"),
         keys::CHATBOX_SAVE => Some("保存"),

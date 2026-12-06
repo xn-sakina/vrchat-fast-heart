@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 
 pub const HEART_RATE_STALE_AFTER: Duration = Duration::from_secs(3);
 pub const HEART_RATE_STOP_AFTER: Duration = Duration::from_secs(10);
-pub(crate) const BPM_HISTORY_LENGTH: usize = 16;
+const BPM_HISTORY_LENGTH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HeartRateSnapshot {
