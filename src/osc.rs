@@ -11,7 +11,7 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::AppEvent;
-use crate::chatbox::ChatTemplate;
+use crate::chatbox::ChatboxProgram;
 use crate::config::Settings;
 use crate::heart_rate::{HeartRateSnapshot, HEART_RATE_STOP_AFTER};
 use crate::i18n;
@@ -135,7 +135,7 @@ pub async fn run_reporter(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
-    chatbox_template: watch::Receiver<Option<Arc<ChatTemplate>>>,
+    chatbox_template: watch::Receiver<Option<Arc<ChatboxProgram>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
@@ -167,7 +167,7 @@ async fn run_reporter_inner(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
-    chatbox_template: watch::Receiver<Option<Arc<ChatTemplate>>>,
+    chatbox_template: watch::Receiver<Option<Arc<ChatboxProgram>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -313,7 +313,7 @@ async fn run_reporter_inner(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {}
-                    result = send_chatbox(&socket, target_addr, &template, bpm) => {
+                    result = send_chatbox(&socket, target_addr, &template, bpm, snapshot) => {
                         if let Err(error) = result {
                             let _ = events.try_send(AppEvent::Log(
                                 LogLevel::Warn,
@@ -334,13 +334,15 @@ async fn run_reporter_inner(
 async fn send_chatbox(
     socket: &UdpSocket,
     target: SocketAddr,
-    template: &ChatTemplate,
+    template: &ChatboxProgram,
     bpm: NonZeroU16,
+    snapshot: HeartRateSnapshot,
 ) -> anyhow::Result<()> {
+    let message = template.render(bpm, snapshot).await?;
     let packet = OscPacket::Message(OscMessage {
         addr: CHATBOX_INPUT.into(),
         args: vec![
-            OscType::String(template.render(bpm)?),
+            OscType::String(message),
             OscType::Bool(true),
             OscType::Bool(false),
         ],
@@ -403,8 +405,13 @@ mod tests {
         let cancel = CancellationToken::new();
         let (heart_rate, snapshot) = watch::channel(Some(HeartRateSnapshot::new(0)));
         let (_debug, debug_mode) = watch::channel(false);
-        let template = Arc::new(ChatTemplate::compile("♡ {{bpm}} {{bpn}}"));
-        let (chatbox, current_template) = watch::channel(Some(template.clone()));
+        let template = ChatboxProgram::from_settings(&crate::chatbox::ChatboxSettings {
+            enabled: true,
+            template: "♡ {{bpm}} {{bpn}}".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (chatbox, current_template) = watch::channel(Some(template));
         let (events, _event_rx) = mpsc::channel(32);
         let reporter = tokio::spawn(run_reporter(
             settings,
@@ -439,13 +446,24 @@ mod tests {
         assert_eq!(receive_message(&receiver).await.addr, avatar_path);
         assert_no_packet(&receiver, Duration::from_millis(100)).await;
 
-        chatbox.send_replace(Some(template));
+        chatbox.send_replace(ChatboxProgram::from_settings(
+            &crate::chatbox::ChatboxSettings {
+                enabled: true,
+                code_mode: true,
+                ..Default::default()
+            },
+        ));
         heart_rate.send_replace(None);
         assert_no_packet(&receiver, Duration::from_millis(1100)).await;
 
-        heart_rate.send_replace(Some(HeartRateSnapshot::new(91)));
+        let first = HeartRateSnapshot::new(89);
+        let second = HeartRateSnapshot::with_previous(90, Some(&first));
+        let latest = HeartRateSnapshot::with_previous(91, Some(&second));
+        heart_rate.send_replace(Some(latest));
         assert_eq!(receive_message(&receiver).await.addr, avatar_path);
-        assert_eq!(receive_message(&receiver).await.addr, CHATBOX_INPUT);
+        let chat_report = receive_message(&receiver).await;
+        assert_eq!(chat_report.addr, CHATBOX_INPUT);
+        assert_eq!(chat_report.args[0], OscType::String("💕 91↑ 💕".into()));
         cancel.cancel();
         timeout(Duration::from_secs(1), reporter)
             .await

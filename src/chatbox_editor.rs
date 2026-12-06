@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -14,11 +14,15 @@ use gpui_component::{
 };
 
 use crate::app::FastHeartApp;
-use crate::chatbox::{self, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_LENGTH};
+use crate::chatbox::{
+    self, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
+};
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
+use crate::heart_rate::BPM_HISTORY_LENGTH;
 use crate::i18n::{self, keys};
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
+const CODE_HIGHLIGHTER: &str = "osc-chatbox-javascript";
 
 pub fn prepare_highlighting() {
     LanguageRegistry::singleton().register(
@@ -32,21 +36,60 @@ pub fn prepare_highlighting() {
             "",
         ),
     );
+    LanguageRegistry::singleton().register(
+        CODE_HIGHLIGHTER,
+        &LanguageConfig::new(
+            CODE_HIGHLIGHTER,
+            tree_sitter_javascript::LANGUAGE.into(),
+            vec![],
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            "",
+            tree_sitter_javascript::LOCALS_QUERY,
+        ),
+    );
     chatbox::warm_up();
 }
 
-pub(crate) fn new_chatbox_input(
-    source: String,
+pub(crate) struct ChatboxInputs {
+    template: Entity<InputState>,
+    code: Entity<InputState>,
+}
+
+impl ChatboxInputs {
+    pub(crate) fn new(settings: &ChatboxSettings, window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            template: new_chatbox_input(&settings.template, false, window, cx),
+            code: new_chatbox_input(&settings.code, true, window, cx),
+        }
+    }
+
+    fn active(&self, code_mode: bool) -> &Entity<InputState> {
+        if code_mode {
+            &self.code
+        } else {
+            &self.template
+        }
+    }
+}
+
+fn new_chatbox_input(
+    source: &str,
+    code_mode: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
+    let highlighter = if code_mode {
+        CODE_HIGHLIGHTER
+    } else {
+        CHATBOX_HIGHLIGHTER
+    };
     cx.new(|cx| {
         let mut input = InputState::new(window, cx)
-            .code_editor(CHATBOX_HIGHLIGHTER)
-            .line_number(false)
+            .code_editor(highlighter)
+            .line_number(code_mode)
             .searchable(false)
             .soft_wrap(true)
-            .default_value(source);
+            .default_value(source.to_owned());
         // Initialize the parser on this input before it is used in the slide-in.
         let _ = input.render(window, cx);
         input
@@ -54,54 +97,58 @@ pub(crate) fn new_chatbox_input(
 }
 
 struct ChatboxDraft {
-    enabled: bool,
-    source: SharedString,
-    length: usize,
-    empty: bool,
+    settings: ChatboxSettings,
+    template_length: usize,
     unknown_variable: bool,
     syntax: ChatboxSyntax,
-    _input_changes: Subscription,
+    _input_changes: [Subscription; 2],
 }
 
 impl ChatboxDraft {
     fn new(
         settings: ChatboxSettings,
-        input: &Entity<InputState>,
+        inputs: &ChatboxInputs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input_changes =
-            cx.subscribe_in(input, window, move |draft, input, event, window, cx| {
+        let template_changes = cx.subscribe_in(
+            &inputs.template,
+            window,
+            move |draft, input, event, window, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
                 }
                 let source = input.read(cx).value();
                 let length = chatbox::character_count(&source);
-                if source == draft.source {
+                if source.as_ref() == draft.settings.template {
                     return;
                 }
-                if length > MAX_LENGTH && length >= draft.length {
+                if length > MAX_LENGTH && length >= draft.template_length {
                     input.update(cx, |input, cx| {
-                        input.set_value(draft.source.clone(), window, cx);
+                        input.set_value(draft.settings.template.clone(), window, cx);
                     });
                     return;
                 }
-                draft.empty = source.trim().is_empty();
                 draft.unknown_variable = draft.syntax.has_unknown_variable(&source);
-                draft.length = length;
-                draft.source = source;
+                draft.template_length = length;
+                draft.settings.template = source.to_string();
                 cx.notify();
-            });
-        let length = chatbox::character_count(&settings.template);
+            },
+        );
+        let code_changes = cx.subscribe(&inputs.code, |draft, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                draft.settings.code = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let template_length = chatbox::character_count(&settings.template);
         let mut syntax = ChatboxSyntax::new();
         Self {
-            enabled: settings.enabled,
-            length,
-            empty: settings.template.trim().is_empty(),
             unknown_variable: syntax.has_unknown_variable(&settings.template),
             syntax,
-            source: settings.template.into(),
-            _input_changes: input_changes,
+            settings,
+            template_length,
+            _input_changes: [template_changes, code_changes],
         }
     }
 }
@@ -146,25 +193,37 @@ impl FastHeartApp {
         let language = self.lang();
         let settings = self.state.settings.chatbox.clone();
         let initially_enabled = settings.enabled;
-        let input = self
-            .next_chatbox_input
+        let inputs = self
+            .next_chatbox_inputs
             .take()
-            .unwrap_or_else(|| new_chatbox_input(settings.template.clone(), window, cx));
-        let input_focus = input.focus_handle(cx);
-        let draft = cx.new(|cx| ChatboxDraft::new(settings, &input, window, cx));
+            .unwrap_or_else(|| ChatboxInputs::new(&settings, window, cx));
+        let input_focus = inputs.active(settings.code_mode).focus_handle(cx);
+        let draft = cx.new(|cx| ChatboxDraft::new(settings, &inputs, window, cx));
         let switch_focus = cx.focus_handle();
 
         window.open_modal(cx, move |modal, _, cx| {
             let current = draft.read(cx);
-            let enabled = current.enabled;
+            let enabled = current.settings.enabled;
+            let code_mode = current.settings.code_mode;
+            let input = inputs.active(code_mode).clone();
             let theme = cx.theme();
-            let length = current.length;
-            let empty = current.empty;
-            let message = if empty {
+            let length = current.template_length;
+            let source = if code_mode {
+                &current.settings.code
+            } else {
+                &current.settings.template
+            };
+            let empty = source.trim().is_empty();
+            let code_too_long = code_mode && source.len() > MAX_CODE_BYTES;
+            let message = if code_mode && empty {
+                Some((keys::CHATBOX_CODE_EMPTY, theme.red))
+            } else if empty {
                 Some((keys::CHATBOX_EMPTY, theme.red))
-            } else if current.unknown_variable {
+            } else if code_too_long {
+                Some((keys::CHATBOX_CODE_TOO_LONG, theme.red))
+            } else if !code_mode && current.unknown_variable {
                 Some((keys::CHATBOX_UNAVAILABLE_VARIABLE, theme.yellow))
-            } else if length > MAX_LENGTH {
+            } else if !code_mode && length > MAX_LENGTH {
                 Some((keys::CHATBOX_TOO_LONG, theme.yellow))
             } else {
                 None
@@ -172,6 +231,7 @@ impl FastHeartApp {
             let switch_draft = draft.clone();
             let switch_input = input.clone();
             let switch_focus_handle = switch_focus.clone();
+            let mode_draft = draft.clone();
             let footer_app = app.clone();
             let footer_draft = draft.clone();
             let close_app = app.clone();
@@ -201,7 +261,7 @@ impl FastHeartApp {
                                         .checked(enabled)
                                         .on_click(move |checked, window, cx| {
                                             switch_draft.update(cx, |draft, cx| {
-                                                draft.enabled = *checked;
+                                                draft.settings.enabled = *checked;
                                                 cx.notify();
                                             });
                                             if *checked {
@@ -216,11 +276,52 @@ impl FastHeartApp {
                             v_flex()
                                 .w_full()
                                 .gap_1()
-                                .child(field_label(i18n::t(language, keys::CHATBOX_TEXT), cx))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(field_label(
+                                            i18n::t(
+                                                language,
+                                                if code_mode {
+                                                    keys::CHATBOX_CODE
+                                                } else {
+                                                    keys::CHATBOX_TEXT
+                                                },
+                                            ),
+                                            cx,
+                                        ))
+                                        .child(
+                                            Switch::new("chatbox-code-mode")
+                                                .checked(code_mode)
+                                                .label(i18n::t(language, keys::CHATBOX_CODE_MODE))
+                                                .disabled(!enabled)
+                                                .on_click(move |checked, _, cx| {
+                                                    mode_draft.update(cx, |draft, cx| {
+                                                        draft.settings.code_mode = *checked;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .when(code_mode, |field| {
+                                    field.child(
+                                        div().text_sm().text_color(theme.muted_foreground).child(
+                                            i18n::tf(
+                                                language,
+                                                keys::CHATBOX_CODE_HINT,
+                                                &[
+                                                    ("count", BPM_HISTORY_LENGTH.to_string()),
+                                                    ("limit", MAX_LENGTH.to_string()),
+                                                ],
+                                            ),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(121.))
+                                        .h(px(if code_mode { 245. } else { 121. }))
                                         .flex_none()
                                         .font_family(OSC_EDITOR_FONT)
                                         .text_sm()
@@ -255,12 +356,14 @@ impl FastHeartApp {
                                                 div.text_color(color).child(i18n::t(language, key))
                                             },
                                         ))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("{length}/{MAX_LENGTH}")),
-                                        ),
+                                        .when(!code_mode, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("{length}/{MAX_LENGTH}")),
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -278,13 +381,9 @@ impl FastHeartApp {
                         Button::new("save-osc-chatbox")
                             .primary()
                             .label(i18n::t(language, keys::CHATBOX_SAVE))
-                            .disabled(empty)
+                            .disabled(empty || code_too_long)
                             .on_click(move |_, window, cx| {
-                                let current = draft.read(cx);
-                                let settings = ChatboxSettings {
-                                    enabled: current.enabled,
-                                    template: current.source.to_string(),
-                                };
+                                let settings = draft.read(cx).settings.clone();
                                 app.update(cx, |app, cx| {
                                     app.save_chatbox(settings);
                                     cx.notify();
@@ -316,9 +415,9 @@ fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut 
     let app = app.downgrade();
     window.defer(cx, move |window, cx| {
         let _ = app.update(cx, |app, cx| {
-            if app.next_chatbox_input.is_none() {
-                let source = app.state.settings.chatbox.template.clone();
-                app.next_chatbox_input = Some(new_chatbox_input(source, window, cx));
+            if app.next_chatbox_inputs.is_none() {
+                app.next_chatbox_inputs =
+                    Some(ChatboxInputs::new(&app.state.settings.chatbox, window, cx));
             }
         });
     });
@@ -326,8 +425,9 @@ fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut 
 
 #[cfg(test)]
 mod tests {
+    use super::{prepare_highlighting, CODE_HIGHLIGHTER};
     use crate::chatbox::{HIGHLIGHT_QUERY, SUPPORTED_STYLE, UNKNOWN_STYLE};
-    use gpui_component::highlighter::HighlightTheme;
+    use gpui_component::highlighter::{HighlightTheme, LanguageRegistry};
     use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
     #[test]
@@ -370,5 +470,35 @@ mod tests {
             assert!(color.r > color.g && color.r > color.b);
             assert!(style.underline.is_none());
         }
+    }
+
+    #[test]
+    fn code_mode_registers_javascript_highlighting_for_the_default_script() {
+        prepare_highlighting();
+        let config = LanguageRegistry::singleton()
+            .language(CODE_HIGHLIGHTER)
+            .unwrap();
+        let source = include_str!("chatbox_default.js");
+        let mut parser = Parser::new();
+        parser.set_language(&config.language).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let query = Query::new(
+            &config.language,
+            &format!("{}{}", config.locals, config.highlights),
+        )
+        .unwrap();
+        let mut cursor = QueryCursor::new();
+        let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
+        let mut styled = Vec::new();
+        while let Some((matched, index)) = captures.next() {
+            let capture = matched.captures[*index];
+            styled.push((
+                &source[capture.node.byte_range()],
+                query.capture_names()[capture.index as usize],
+            ));
+        }
+        assert!(styled.contains(&("return", "keyword")));
+        assert!(styled.contains(&("\"↑\"", "string")));
     }
 }

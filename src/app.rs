@@ -14,7 +14,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
-use crate::chatbox::{ChatTemplate, ChatboxSettings};
+use crate::chatbox::{ChatboxProgram, ChatboxSettings};
+use crate::chatbox_editor::ChatboxInputs;
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
@@ -213,7 +214,7 @@ pub struct FastHeartApp {
     shutdown: CancellationToken,
     heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
     osc_debug_tx: watch::Sender<bool>,
-    chatbox_tx: watch::Sender<Option<Arc<ChatTemplate>>>,
+    chatbox_tx: watch::Sender<Option<Arc<ChatboxProgram>>>,
     report_cancel: Option<CancellationToken>,
     http_receiver_cancel: Option<CancellationToken>,
     http_receiver_generation: u64,
@@ -228,7 +229,7 @@ pub struct FastHeartApp {
     pub(crate) port_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
-    pub(crate) next_chatbox_input: Option<Entity<InputState>>,
+    pub(crate) next_chatbox_inputs: Option<ChatboxInputs>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
@@ -270,10 +271,7 @@ impl FastHeartApp {
         let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
-        let chatbox_template = settings
-            .chatbox
-            .enabled
-            .then(|| Arc::new(ChatTemplate::compile(&settings.chatbox.template)));
+        let chatbox_template = ChatboxProgram::from_settings(&settings.chatbox);
         let (chatbox_tx, _) = watch::channel(chatbox_template);
         let shutdown = CancellationToken::new();
 
@@ -333,11 +331,7 @@ impl FastHeartApp {
                 .placeholder("{\n  \"/avatar/parameters/Example\": true\n}")
                 .default_value(settings.debug_osc_json.clone())
         });
-        let next_chatbox_input = Some(crate::chatbox_editor::new_chatbox_input(
-            settings.chatbox.template.clone(),
-            window,
-            cx,
-        ));
+        let next_chatbox_inputs = Some(ChatboxInputs::new(&settings.chatbox, window, cx));
         let mut _subscriptions = vec![
             subscribe_input(cx, window, &host_input, |this, value| {
                 this.state.draft_settings.osc_host = value;
@@ -425,7 +419,7 @@ impl FastHeartApp {
             port_input,
             path_input,
             batch_osc_input,
-            next_chatbox_input,
+            next_chatbox_inputs,
             batch_osc_feedback: None,
             batch_osc_sending: false,
             main_scroll_handle: ScrollHandle::new(),
@@ -893,9 +887,7 @@ impl FastHeartApp {
     }
 
     pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings) {
-        let template = settings
-            .enabled
-            .then(|| Arc::new(ChatTemplate::compile(&settings.template)));
+        let template = ChatboxProgram::from_settings(&settings);
         self.chatbox_tx.send_replace(template);
         self.state.settings.chatbox = settings;
         self.persist_live_settings();

@@ -4,19 +4,42 @@ use anyhow::{anyhow, bail, Result};
 
 pub const HEART_RATE_STALE_AFTER: Duration = Duration::from_secs(3);
 pub const HEART_RATE_STOP_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const BPM_HISTORY_LENGTH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HeartRateSnapshot {
     pub bpm: u16,
     pub received_at: Instant,
+    history: [u16; BPM_HISTORY_LENGTH],
 }
 
 impl HeartRateSnapshot {
     pub fn new(bpm: u16) -> Self {
+        Self::with_previous(bpm, None)
+    }
+
+    pub(crate) fn with_previous(bpm: u16, previous: Option<&Self>) -> Self {
+        let mut history = [0; BPM_HISTORY_LENGTH];
+        if bpm != 0 {
+            if let Some(previous) = previous.filter(|sample| sample.is_fresh()) {
+                history[..BPM_HISTORY_LENGTH - 1].copy_from_slice(&previous.history[1..]);
+            }
+            history[BPM_HISTORY_LENGTH - 1] = bpm;
+        }
         Self {
             bpm,
             received_at: Instant::now(),
+            history,
         }
+    }
+
+    pub(crate) fn bpm_history(&self) -> &[u16] {
+        let start = self
+            .history
+            .iter()
+            .position(|&bpm| bpm != 0)
+            .unwrap_or(BPM_HISTORY_LENGTH);
+        &self.history[start..]
     }
 
     pub fn is_fresh(&self) -> bool {
@@ -78,7 +101,7 @@ fn ensure_available(bytes: &[u8], offset: usize, len: usize, field: &str) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::parse_heart_rate_measurement;
+    use super::*;
 
     #[test]
     fn parses_u8_heart_rate() {
@@ -96,5 +119,23 @@ mod tests {
     #[test]
     fn rejects_truncated_rr_interval() {
         assert!(parse_heart_rate_measurement(&[0x10, 72, 0x01]).is_err());
+    }
+
+    #[test]
+    fn snapshot_history_is_bounded_and_resets_after_invalid_or_stale_samples() {
+        let mut snapshot = HeartRateSnapshot::new(60);
+        for bpm in 61..=80 {
+            snapshot = HeartRateSnapshot::with_previous(bpm, Some(&snapshot));
+        }
+        assert_eq!(snapshot.bpm_history(), (65..=80).collect::<Vec<_>>());
+
+        let zero = HeartRateSnapshot::with_previous(0, Some(&snapshot));
+        assert!(zero.bpm_history().is_empty());
+        let resumed = HeartRateSnapshot::with_previous(80, Some(&zero));
+        assert_eq!(resumed.bpm_history(), &[80]);
+
+        snapshot.received_at -= HEART_RATE_STALE_AFTER;
+        let after_gap = HeartRateSnapshot::with_previous(81, Some(&snapshot));
+        assert_eq!(after_gap.bpm_history(), &[81]);
     }
 }

@@ -894,18 +894,14 @@ impl BleManager {
                 if !connection.automatic {
                     self.auto_connect_suppressed = false;
                 }
-                self.heart_rate_tx
-                    .send_replace(Some(HeartRateSnapshot::new(success.first_bpm)));
+                let snapshot = HeartRateSnapshot::new(success.first_bpm);
+                self.heart_rate_tx.send_replace(Some(snapshot.clone()));
                 if !connection.automatic
                     || self.settings.last_device_id.as_deref() == Some(connected.id.as_str())
                 {
                     self.persist_last_device(&connected).await;
                 }
-                send_app_event(
-                    &self.events,
-                    AppEvent::HeartRateUpdated(HeartRateSnapshot::new(success.first_bpm)),
-                )
-                .await;
+                send_app_event(&self.events, AppEvent::HeartRateUpdated(snapshot)).await;
                 send_app_event(&self.events, AppEvent::DeviceConnected(connected)).await;
             }
             Err(error) => {
@@ -969,13 +965,9 @@ impl BleManager {
             return;
         }
 
-        self.heart_rate_tx
-            .send_replace(Some(HeartRateSnapshot::new(bpm)));
-        send_app_event(
-            &self.events,
-            AppEvent::HeartRateUpdated(HeartRateSnapshot::new(bpm)),
-        )
-        .await;
+        let snapshot = HeartRateSnapshot::with_previous(bpm, self.heart_rate_tx.borrow().as_ref());
+        self.heart_rate_tx.send_replace(Some(snapshot.clone()));
+        send_app_event(&self.events, AppEvent::HeartRateUpdated(snapshot)).await;
     }
 
     async fn handle_notification_stopped(
