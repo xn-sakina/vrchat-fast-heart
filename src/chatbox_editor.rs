@@ -193,12 +193,12 @@ impl ChatboxDraft {
             editor.view.update(cx, |view, _| view.show());
             editor.set_enabled(self.settings.enabled && !self.saving_code, cx);
             let draft = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
+            window.on_next_frame(move |window, cx| {
                 if let Some(draft) = draft.upgrade() {
                     let draft = draft.read(cx);
                     if draft.settings.code_mode && draft.settings.enabled && !draft.saving_code {
                         if let Some(editor) = draft.code_editor.ready() {
-                            editor.focus(cx);
+                            editor.focus(window, cx);
                         }
                     }
                 }
@@ -340,7 +340,7 @@ impl FastHeartApp {
                                                 {
                                                     editor.set_enabled(*checked, cx);
                                                     if *checked {
-                                                        editor.focus(cx);
+                                                        editor.focus(window, cx);
                                                     } else {
                                                         switch_focus_handle.focus(window);
                                                     }

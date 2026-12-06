@@ -14,18 +14,19 @@ fn build_chatbox_editor() {
     let editor = std::path::Path::new("assets/chatbox-editor");
     for input in [
         "editor.js",
+        "github-theme.js",
         "build.mjs",
         "package.json",
         "package-lock.json",
     ] {
         println!("cargo:rerun-if-changed={}", editor.join(input).display());
     }
-    let bundle =
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("chatbox-editor.js");
+    let output =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("chatbox-editor");
     let status = std::process::Command::new("node")
         .current_dir(editor)
         .args(["build.mjs"])
-        .arg(bundle)
+        .arg(output)
         .status()
         .expect("Building the chatbox editor requires Node.js");
     assert!(

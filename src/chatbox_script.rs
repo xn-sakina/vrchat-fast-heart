@@ -27,7 +27,7 @@ const MAX_ERROR_BYTES: usize = 64 * 1024;
 #[derive(serde::Serialize)]
 pub(crate) struct SyntaxDiagnostic {
     line: usize,
-    column: usize,
+    column: Option<usize>,
     message: String,
 }
 
@@ -41,9 +41,9 @@ impl SyntaxDiagnostic {
                 .filter(|part| !part.is_empty());
             let line = numbers.next()?.parse::<usize>().ok()?;
             let column = numbers.next().and_then(|value| value.parse().ok());
-            Some((line.saturating_sub(1).max(1), column.unwrap_or(1)))
+            Some((line.saturating_sub(1).max(1), column))
         });
-        let (line, column) = location.unwrap_or((1, 1));
+        let (line, column) = location.unwrap_or((1, None));
         Self {
             line,
             column,

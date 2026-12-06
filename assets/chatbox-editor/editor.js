@@ -1,58 +1,111 @@
-import { javascript } from "@codemirror/lang-javascript";
-import { linter, setDiagnostics, setDiagnosticsEffect } from "@codemirror/lint";
-import { Compartment, EditorState } from "@codemirror/state";
-import { oneDark } from "@codemirror/theme-one-dark";
-import { openSearchPanel } from "@codemirror/search";
-import { basicSetup, EditorView } from "codemirror";
+import { editor, languages, MarkerSeverity, Range, Uri } from "monaco-editor";
+import { javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
+import { language } from "monaco-editor/languages/definitions/javascript/javascript.js";
+import { defineGitHubThemes } from "./github-theme.js";
 
 const { code, dark, enabled } = JSON.parse(document.querySelector("#settings").textContent);
-const editable = new Compartment();
-const editMode = (value) => [EditorView.editable.of(value), EditorState.readOnly.of(!value)];
-const theme = EditorView.theme({
-  "&": { height: "100%", backgroundColor: "transparent" },
-  "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "ui-monospace, Menlo, Consolas, monospace" },
-  ".cm-gutters": { backgroundColor: "transparent" },
-}, { dark });
+const container = document.querySelector("#editor");
+const diagnostics = "chatbox-syntax";
+const workerUrls = new Map();
 
-const view = new EditorView({
-  doc: code,
-  extensions: [
-    basicSetup, javascript(), dark ? oneDark : [], theme, editable.of(editMode(enabled)),
-    linter(null),
-    EditorState.transactionExtender.of((tr) =>
-      tr.docChanged ? { effects: setDiagnosticsEffect.of([]) } : null),
-  ],
-  parent: document.querySelector("#editor"),
+window.MonacoEnvironment = {
+  async getWorker(_id, label) {
+    // WKWebView does not load Worker scripts directly from a custom URL scheme.
+    const file = label === "javascript" || label === "typescript"
+      ? "/typescript.worker.js"
+      : "/editor.worker.js";
+    if (!workerUrls.has(file)) {
+      workerUrls.set(file, fetch(file).then(async (response) => {
+        if (!response.ok) throw new Error(`Could not load ${file}: ${response.status}`);
+        return URL.createObjectURL(new Blob([await response.text()], { type: "text/javascript" }));
+      }));
+    }
+    return new Worker(await workerUrls.get(file), { name: label });
+  },
+};
+
+// QuickJS validates the stored script on open and the draft on save.
+// Monaco's language service remains available for completions and navigation.
+javascriptDefaults.setModeConfiguration({
+  ...javascriptDefaults.modeConfiguration,
+  diagnostics: false,
+});
+languages.setMonarchTokensProvider("javascript", language);
+defineGitHubThemes();
+
+const model = editor.createModel(code, "javascript", Uri.file("/chatbox.js"));
+const view = editor.create(container, {
+  model,
+  theme: dark ? "github-dark-dimmed" : "github-light",
+  automaticLayout: true,
+  readOnly: !enabled,
+  renderValidationDecorations: "on",
+  editContext: false,
+  wordWrap: "on",
+  minimap: { enabled: false },
+  stickyScroll: { enabled: false },
+  scrollBeyondLastLine: false,
+  fontFamily: "ui-monospace, Menlo, Consolas, monospace",
+  fontSize: 13,
+  lineHeight: 20,
+  padding: { top: 8, bottom: 8 },
+  copyWithSyntaxHighlighting: false,
+  find: { globalFindClipboard: false },
+});
+
+let pendingReveal;
+let diagnosedValue;
+function revealDiagnostic() {
+  if (!pendingReveal || view.getLayoutInfo().height === 0) return;
+  view.revealRangeInCenterIfOutsideViewport(pendingReveal);
+  pendingReveal = undefined;
+}
+
+view.onDidLayoutChange(revealDiagnostic);
+model.onDidChangeContent(() => {
+  if (diagnosedValue === undefined || model.getValue() === diagnosedValue) return;
+  diagnosedValue = undefined;
+  pendingReveal = undefined;
+  editor.setModelMarkers(model, diagnostics, []);
 });
 
 window.chatboxEditor = {
   read() {
-    return view.state.doc.toString();
+    return model.getValue();
   },
   focus() {
     view.focus();
   },
   find() {
-    openSearchPanel(view);
+    view.getAction("actions.find").run();
   },
   setEnabled(value) {
-    view.dispatch({ effects: editable.reconfigure(editMode(value)) });
-    view.dom.classList.toggle("cm-chatbox-readonly", !value);
+    view.updateOptions({ readOnly: !value });
   },
   showSyntaxError({ line, column, message }) {
-    const { doc } = view.state;
-    const row = doc.line(Math.min(line, doc.lines));
-    const position = Math.min(row.from + column - 1, row.to);
-    const mark = Math.max(row.from, Math.min(position, row.to - 1));
-    const word = view.state.wordAt(mark);
-    const from = word?.from ?? mark;
-    const to = word?.to ?? Math.min(mark + 1, row.to);
-    view.dispatch(setDiagnostics(view.state, [{ from, to, severity: "error", message }]));
-    view.dispatch({ effects: EditorView.scrollIntoView(from) });
+    // The QuickJS wrapper can report EOF on a line past the end of the script.
+    let lineNumber = Math.min(line, model.getLineCount());
+    while (lineNumber > 1 && !model.getLineContent(lineNumber).trim()) lineNumber--;
+    const lastColumn = model.getLineLastNonWhitespaceColumn(lineNumber);
+    const maxStart = Math.max(1, lastColumn - 1);
+    const start = Math.min(column ?? model.getLineFirstNonWhitespaceColumn(lineNumber), maxStart);
+    const startColumn = Math.max(1, start);
+    const word = column === null ? null :
+      model.getWordAtPosition({ lineNumber, column: startColumn });
+    const endColumn = column === null ? Math.max(startColumn, lastColumn) :
+      Math.min(startColumn + 1, model.getLineMaxColumn(lineNumber));
+    const range = new Range(
+      lineNumber,
+      word?.startColumn ?? startColumn,
+      lineNumber,
+      word?.endColumn ?? endColumn,
+    );
+    diagnosedValue = model.getValue();
+    editor.setModelMarkers(model, diagnostics, [{ ...range, message, severity: MarkerSeverity.Error }]);
+    pendingReveal = range;
+    revealDiagnostic();
     return true;
   },
 };
 
-view.dom.classList.toggle("cm-chatbox-readonly", !enabled);
-window.addEventListener("load", () => window.ipc?.postMessage("ready"), { once: true });
+window.ipc?.postMessage("ready");

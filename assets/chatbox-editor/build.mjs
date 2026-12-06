@@ -3,13 +3,21 @@ import { build } from "esbuild";
 
 const cargoOutput = process.argv[2];
 const { metafile } = await build({
-  entryPoints: ["editor.js"],
+  entryPoints: {
+    "editor": "editor.js",
+    "editor.worker": "monaco-editor/editor/editor.worker.js",
+    "typescript.worker": "monaco-editor/language/typescript/ts.worker.js",
+  },
   bundle: true,
+  format: "iife",
+  loader: { ".ttf": "dataurl" },
   minify: true,
   target: ["safari14", "chrome100"],
   supported: { destructuring: true },
+  legalComments: "none",
+  logLimit: 8,
   metafile: true,
-  outfile: cargoOutput ?? "editor.bundle.js",
+  outdir: cargoOutput ?? "dist",
 });
 
 if (cargoOutput) process.exit(0);
@@ -19,9 +27,17 @@ for (const path of Object.keys(metafile.inputs)) {
   const match = path.match(/^node_modules\/(@[^/]+\/[^/]+|[^/]+)/);
   if (match) bundledPackages.add(match[1]);
 }
-const licenses = await Promise.all([...bundledPackages].sort().map(async (name) =>
-  `${name}\n\n${(await readFile(`node_modules/${name}/LICENSE`, "utf8")).trim()}`,
-));
+const licenseFiles = {
+  dompurify: ["LICENSE", "LICENSE-MPL"],
+  marked: ["LICENSE.md"],
+  "monaco-editor": ["LICENSE", "ThirdPartyNotices.txt"],
+};
+const licenses = await Promise.all([...bundledPackages].sort().map(async (name) => {
+  const notices = await Promise.all((licenseFiles[name] ?? ["LICENSE"]).map(async (file) =>
+    (await readFile(`node_modules/${name}/${file}`, "utf8")).trim(),
+  ));
+  return `${name}\n\n${notices.join("\n\n")}`;
+}));
 licenses.push(`QuickJS-NG\n\n${(await readFile("quickjs-ng.LICENSE", "utf8")).trim()}`);
 await writeFile("third-party.LICENSE", licenses.join("\n\n"));
 await copyFile("node_modules/quickjs-wasi/quickjs.wasm", "quickjs.wasm");

@@ -1,24 +1,31 @@
 use std::borrow::Cow;
 
 use anyhow::Result;
-use gpui::{App, AppContext as _, Entity, Window};
+use gpui::{App, AppContext as _, Entity, Focusable as _, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
 use tokio::sync::mpsc;
 use wry::{http::Response, WebViewBuilder};
 
 use crate::chatbox_script::SyntaxDiagnostic;
 
-const BUNDLE: &str = include_str!(concat!(env!("OUT_DIR"), "/chatbox-editor.js"));
+const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.js"));
+const STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.css"));
+const EDITOR_WORKER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.worker.js"));
+const TYPESCRIPT_WORKER: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/chatbox-editor/typescript.worker.js"
+));
 const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 const WINDOWS_EDITOR_ORIGIN: &str = "http://chatbox-editor.localhost";
 const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; worker-src blob:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/editor.css">
 <style>
   html, body, #editor { height: 100%; margin: 0; overflow: hidden; }
   body { font: 13px system-ui; color-scheme: light dark; }
-  .cm-editor.cm-chatbox-readonly { opacity: .6; }
 </style>
 <div id="editor"></div>
 <script nonce="editor" type="application/json" id="settings">"#;
@@ -46,24 +53,41 @@ impl WebCodeEditor {
         })
         .to_string()
         .replace('<', "\\u003c");
-        let html = format!("{HTML}{encoded}</script><script nonce=\"editor\">{BUNDLE}\n</script>")
-            .into_bytes();
+        let html = format!(
+            "{HTML}{encoded}</script><script nonce=\"editor\" src=\"/editor.js\" defer></script>"
+        )
+        .into_bytes();
         let builder = WebViewBuilder::new()
             .with_url(format!("{EDITOR_ORIGIN}/"))
             .with_custom_protocol("chatbox-editor".into(), move |_, request| {
-                if request.method() == wry::http::Method::GET
-                    && is_editor_url(&request.uri().to_string())
+                let uri = request.uri();
+                if request.method() != wry::http::Method::GET
+                    || uri.query().is_some()
+                    || !matches!(
+                        (
+                            uri.scheme_str(),
+                            uri.authority().map(|authority| authority.as_str())
+                        ),
+                        (Some("chatbox-editor"), Some("localhost"))
+                            | (Some("http"), Some("chatbox-editor.localhost"))
+                    )
                 {
-                    Response::builder()
-                        .header("Content-Type", "text/html; charset=utf-8")
-                        .body(Cow::Owned(html.clone()))
-                        .unwrap()
-                } else {
-                    Response::builder()
-                        .status(404)
-                        .body(Cow::Borrowed(&[] as &[u8]))
-                        .unwrap()
+                    return missing_asset();
                 }
+                let (mime, body) = match uri.path() {
+                    "/" => ("text/html; charset=utf-8", Cow::Owned(html.clone())),
+                    "/editor.css" => ("text/css", Cow::Borrowed(STYLE)),
+                    "/editor.js" => ("text/javascript", Cow::Borrowed(BUNDLE)),
+                    "/editor.worker.js" => ("text/javascript", Cow::Borrowed(EDITOR_WORKER)),
+                    "/typescript.worker.js" => {
+                        ("text/javascript", Cow::Borrowed(TYPESCRIPT_WORKER))
+                    }
+                    _ => return missing_asset(),
+                };
+                Response::builder()
+                    .header("Content-Type", mime)
+                    .body(body)
+                    .unwrap()
             })
             .with_devtools(false)
             .with_visible(false)
@@ -97,8 +121,9 @@ impl WebCodeEditor {
         ))
     }
 
-    pub(crate) fn focus(&self, cx: &App) {
+    pub(crate) fn focus(&self, window: &mut Window, cx: &App) {
         let view = self.view.read(cx);
+        view.focus_handle(cx).focus(window);
         let _ = view.focus();
         let _ = view.evaluate_script("window.chatboxEditor?.focus()");
     }
@@ -138,6 +163,13 @@ impl WebCodeEditor {
     }
 }
 
+fn missing_asset() -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(404)
+        .body(Cow::Borrowed(&[] as &[u8]))
+        .unwrap()
+}
+
 fn is_editor_url(url: &str) -> bool {
     matches!(
         url.trim_end_matches('/'),
@@ -150,7 +182,12 @@ mod macos {
     use std::{ptr, ptr::NonNull};
 
     use block2::RcBlock;
-    use objc2::{rc::Retained, runtime::AnyObject, sel, MainThreadMarker};
+    use objc2::{
+        class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, Bool},
+        sel, MainThreadMarker,
+    };
     use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSView};
     use objc2_foundation::{ns_string, NSObjectProtocol};
     use wry::WebViewExtMacOS as _;
@@ -175,7 +212,11 @@ mod macos {
                     return event.as_ptr();
                 };
                 let app = NSApplication::sharedApplication(mtm);
-                let Some(window) = key.window(mtm).or_else(|| app.keyWindow()) else {
+                let Some(window) = key
+                    .window(mtm)
+                    .or_else(|| app.keyWindow())
+                    .filter(|window| view.window().as_deref() == Some(window))
+                else {
                     return event.as_ptr();
                 };
                 let Some(responder) = window
@@ -187,13 +228,12 @@ mod macos {
                 if !responder.isDescendantOf(&view) {
                     return event.as_ptr();
                 }
-                let Some(character) = key.charactersIgnoringModifiers() else {
-                    return event.as_ptr();
-                };
-                // Child Wry views intentionally opt out of AppKit key equivalents.
-                // Route only editor shortcuts while this view owns the responder.
-                let action = match character.to_string().to_ascii_lowercase().as_str() {
-                    "f" if !modifiers.contains(NSEventModifierFlags::Shift) => {
+                let shifted = modifiers.contains(NSEventModifierFlags::Shift);
+                let character = key
+                    .charactersIgnoringModifiers()
+                    .map(|value| value.to_string());
+                let action = match character.as_deref() {
+                    Some("f" | "F") if !shifted => {
                         unsafe {
                             view.evaluateJavaScript_completionHandler(
                                 ns_string!("window.chatboxEditor?.find()"),
@@ -202,25 +242,30 @@ mod macos {
                         };
                         return ptr::null_mut();
                     }
-                    "c" => sel!(copy:),
-                    "v" if modifiers.contains(NSEventModifierFlags::Shift) => {
-                        sel!(pasteAsPlainText:)
+                    Some("c" | "C") if !shifted => Some(sel!(copy:)),
+                    Some("x" | "X") if !shifted => Some(sel!(cut:)),
+                    Some("v" | "V") if shifted => Some(sel!(pasteAsPlainText:)),
+                    Some("v" | "V") => Some(sel!(paste:)),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    // These commands must use the native pasteboard. Monaco's
+                    // textarea then receives WebKit's trusted copy/paste event.
+                    let target: &AnyObject = if responder.respondsToSelector(action) {
+                        &responder
+                    } else {
+                        &view
+                    };
+                    if unsafe { app.sendAction_to_from(action, Some(target), Some(&view)) } {
+                        return ptr::null_mut();
                     }
-                    "v" => sel!(paste:),
-                    "x" => sel!(cut:),
-                    "a" => sel!(selectAll:),
-                    _ => return event.as_ptr(),
+                }
+                // Wry turns off key equivalents for child views. Ask WebKit
+                // directly before GPUI's window or the app menu sees them.
+                let handled: Bool = unsafe {
+                    msg_send![super(&*view, class!(WKWebView)), performKeyEquivalent: key]
                 };
-                // Restrict the action to WebKit. GPUI also registers these
-                // selectors as menu handlers that require an NSMenuItem sender.
-                let target: &AnyObject = if responder.respondsToSelector(action) {
-                    &responder
-                } else if view.respondsToSelector(action) {
-                    &view
-                } else {
-                    return event.as_ptr();
-                };
-                if unsafe { app.sendAction_to_from(action, Some(target), Some(&view)) } {
+                if handled.as_bool() {
                     ptr::null_mut()
                 } else {
                     event.as_ptr()
