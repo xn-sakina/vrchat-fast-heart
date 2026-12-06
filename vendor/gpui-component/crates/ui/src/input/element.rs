@@ -673,6 +673,11 @@ impl Element for TextElement {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let mut bounds = bounds;
+        let value_color = if state.disabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        };
 
         let (display_text, text_color) = if is_empty {
             (
@@ -680,12 +685,9 @@ impl Element for TextElement {
                 cx.theme().muted_foreground,
             )
         } else if state.masked {
-            (
-                &Rope::from("*".repeat(text.chars().count())),
-                cx.theme().foreground,
-            )
+            (&Rope::from("*".repeat(text.chars().count())), value_color)
         } else {
-            (&text, cx.theme().foreground)
+            (&text, value_color)
         };
 
         let text_style = window.text_style();
@@ -928,16 +930,19 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.state.read(cx).focus_handle.clone();
         let show_cursor = self.state.read(cx).show_cursor(window, cx);
-        let focused = focus_handle.is_focused(window);
+        let disabled = self.state.read(cx).disabled;
+        let focused = !disabled && focus_handle.is_focused(window);
         let bounds = prepaint.bounds;
         let selected_range = self.state.read(cx).selected_range;
         let visible_range = &prepaint.last_layout.visible_range;
 
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.state.clone()),
-            cx,
-        );
+        if !disabled {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.state.clone()),
+                cx,
+            );
+        }
 
         // Set Root focused_input when self is focused
         if focused {
@@ -1010,7 +1015,7 @@ impl Element for TextElement {
                 bounds: input_bounds,
             }),
             |window| {
-                if window.is_window_active() {
+                if !disabled && window.is_window_active() {
                     let secondary_selection = cx.theme().selection.saturation(0.1);
                     for (path, is_active) in prepaint.search_match_paths.iter() {
                         window.paint_path(path.clone(), secondary_selection);

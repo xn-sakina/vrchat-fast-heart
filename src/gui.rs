@@ -2,8 +2,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, px, relative, uniform_list, AnyElement, App, ClickEvent, Context, Div, Entity,
     Focusable as _, Hsla, ImageSource, InteractiveElement as _, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, ParentElement as _, Pixels, Render, Resource,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    ListHorizontalSizingBehavior, ParentElement as _, Pixels, Render, Resource, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
 };
 use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -212,15 +212,8 @@ impl FastHeartApp {
             && self.bluetooth_is_available()
             && !matches!(self.state.device, DeviceState::Disconnecting(_));
 
-        // Disconnect is allowed only when truly connected (not already disconnecting).
-        let can_disconnect =
-            can_change_device && matches!(self.state.device, DeviceState::Connected(_));
+        let connected = matches!(self.state.device, DeviceState::Connected(_));
         let is_disconnecting = matches!(self.state.device, DeviceState::Disconnecting(_));
-
-        // The status row combines the colored status block (always present) with
-        // an optional inline "断开 / 正在断开…" button. The row's height is
-        // dictated by the status block (which is taller than the button), so
-        // showing/hiding the button never changes the panel's layout.
         let status = self.render_device_status_block(cx);
 
         panel(cx)
@@ -235,32 +228,26 @@ impl FastHeartApp {
                     .items_start()
                     .gap_3()
                     .child(div().flex_1().min_w(px(0.)).child(status))
-                    .when(can_disconnect, |this| {
-                        this.child(
+                    .when(connected || is_disconnecting, |this| {
+                        let (label, width) = if is_disconnecting {
+                            (i18n::keys::UI_DISCONNECTING, px(96.))
+                        } else {
+                            (i18n::keys::UI_DISCONNECT, px(72.))
+                        };
+                        this.child(button_with_enabled_state(
                             Button::new("disconnect-device")
-                                .cursor_pointer()
-                                .label(i18n::t(self.lang(), i18n::keys::UI_DISCONNECT))
+                                .label(i18n::t(self.lang(), label))
                                 .primary()
                                 .compact()
-                                .min_w(px(72.))
+                                .min_w(width)
                                 .on_click(cx.listener(|this, _, _window, _cx| {
                                     this.send_ble_command_key(
                                         BleCommand::Disconnect,
                                         i18n::keys::UI_DISCONNECT,
                                     );
                                 })),
-                        )
-                    })
-                    .when(is_disconnecting, |this| {
-                        this.child(
-                            Button::new("disconnect-device")
-                                .cursor_pointer()
-                                .label(i18n::t(self.lang(), i18n::keys::UI_DISCONNECTING))
-                                .primary()
-                                .compact()
-                                .min_w(px(96.))
-                                .disabled(true),
-                        )
+                            can_change_device && connected,
+                        ))
                     }),
             )
             .child(
@@ -757,10 +744,10 @@ impl FastHeartApp {
         let config_editable = !self.report_locks_ui() && !self.state.shutting_down;
         let (config_label, config_color) =
             config_status_label_with_color(&self.state.config, self.lang(), cx);
-        let config_message = config_error(&self.state.config).or_else(|| {
-            self.report_locks_ui()
-                .then(|| i18n::t(self.lang(), i18n::keys::UI_REPORTING_LOCKS_CONFIG).to_owned())
-        });
+        let config_error = config_error(&self.state.config);
+        let can_save = config_editable && matches!(self.state.config, ConfigState::Dirty);
+        let can_cancel = config_editable
+            && !matches!(self.state.config, ConfigState::Clean | ConfigState::Saving);
 
         let body = v_flex()
             .w_full()
@@ -770,32 +757,17 @@ impl FastHeartApp {
             .gap_3()
             .child(config_row(
                 i18n::t(self.lang(), i18n::keys::UI_CONFIG_HOST),
-                config_text_input(
-                    &self.host_input,
-                    self.state.draft_settings.osc_host.clone(),
-                    config_editable,
-                    cx,
-                ),
+                config_text_input(&self.host_input, config_editable),
                 cx,
             ))
             .child(config_row(
                 i18n::t(self.lang(), i18n::keys::UI_CONFIG_PORT),
-                config_text_input(
-                    &self.port_input,
-                    self.state.draft_settings.osc_port.clone(),
-                    config_editable,
-                    cx,
-                ),
+                config_text_input(&self.port_input, config_editable),
                 cx,
             ))
             .child(config_row(
                 i18n::t(self.lang(), i18n::keys::UI_CONFIG_PATH),
-                config_text_input(
-                    &self.path_input,
-                    self.state.draft_settings.osc_path.clone(),
-                    config_editable,
-                    cx,
-                ),
+                config_text_input(&self.path_input, config_editable),
                 cx,
             ))
             .child(config_row(
@@ -808,34 +780,23 @@ impl FastHeartApp {
                     .items_center()
                     .gap_2()
                     .pt_2()
-                    .child(
+                    .child(button_with_enabled_state(
                         Button::new("save-config")
-                            .cursor_pointer()
                             .label(i18n::t(self.lang(), i18n::keys::UI_SAVE_CONFIG))
                             .primary()
-                            .disabled(
-                                !config_editable
-                                    || !matches!(self.state.config, ConfigState::Dirty),
-                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_config(window, cx);
                             })),
-                    )
-                    .child(
+                        can_save,
+                    ))
+                    .child(button_with_enabled_state(
                         Button::new("cancel-config")
-                            .cursor_pointer()
                             .label(i18n::t(self.lang(), i18n::keys::UI_CANCEL_CHANGES))
-                            .disabled(
-                                !config_editable
-                                    || matches!(
-                                        self.state.config,
-                                        ConfigState::Clean | ConfigState::Saving
-                                    ),
-                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_config_changes(window, cx);
                             })),
-                    ),
+                        can_cancel,
+                    )),
             );
 
         panel(cx)
@@ -857,8 +818,8 @@ impl FastHeartApp {
                             .items_center()
                             .justify_end()
                             .gap_2()
-                            .when_some(config_message, |this, message| {
-                                this.child(config_inline_message(message, &self.state.config, cx))
+                            .when_some(config_error, |this, message| {
+                                this.child(config_inline_error(message, cx))
                             })
                             .child(self.render_chatbox_button(cx))
                             .child(
@@ -1003,35 +964,23 @@ impl FastHeartApp {
     fn render_interval_picker(&self, editable: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.state.draft_settings.report_interval_secs;
 
-        if !editable {
-            return blur_on_out(
-                h_flex()
-                    .w_full()
-                    .min_w(px(0.))
-                    .gap_1()
-                    .cursor_not_allowed()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .children(
-                        REPORT_INTERVAL_OPTIONS_SECS
-                            .iter()
-                            .map(|secs| readonly_interval_segment(*secs, *secs == current, cx)),
-                    ),
-            )
-            .into_any_element();
-        }
-
         let group = ButtonGroup::new("interval-select")
             .compact()
-            .outline()
+            .disabled(!editable)
             .children(REPORT_INTERVAL_OPTIONS_SECS.iter().map(|secs| {
-                Button::new(("interval-option", *secs))
+                let selected = *secs == current;
+                let button = Button::new(("interval-option", *secs))
                     .label(format!("{secs}s"))
-                    .selected(*secs == current)
-                    .compact()
                     .min_w(px(48.))
+                    .selected(selected)
+                    .map(|button| {
+                        if !editable && selected {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        }
+                    });
+                button_with_enabled_state(button, editable)
             }))
             .on_click(cx.listener(|this, indexes: &Vec<usize>, _window, cx| {
                 if let Some(index) = indexes.first().copied() {
@@ -1043,7 +992,7 @@ impl FastHeartApp {
                 }
             }));
 
-        blur_on_out(group).into_any_element()
+        blur_on_out(group)
     }
 
     fn render_logs(&mut self, height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1297,7 +1246,7 @@ fn status_block(
 /// Wraps an interactive element (text input, select, ...) so that a mouse-down
 /// anywhere outside of it removes window focus, mimicking the way web inputs
 /// lose focus when the user clicks elsewhere.
-fn blur_on_out(el: impl IntoElement) -> impl IntoElement {
+fn blur_on_out(el: impl IntoElement) -> Stateful<Div> {
     div()
         .id("blur-on-out")
         .w_full()
@@ -1306,46 +1255,16 @@ fn blur_on_out(el: impl IntoElement) -> impl IntoElement {
         .child(el)
 }
 
-fn config_text_input(
-    input: &Entity<InputState>,
-    value: String,
-    editable: bool,
-    cx: &mut Context<FastHeartApp>,
-) -> impl IntoElement {
-    if editable {
-        return blur_on_out(TextInput::new(input).w_full()).into_any_element();
-    }
+fn config_text_input(input: &Entity<InputState>, editable: bool) -> impl IntoElement {
+    blur_on_out(TextInput::new(input).w_full().disabled(!editable)).text_size(px(14.))
+}
 
-    blur_on_out(
-        div()
-            .w_full()
-            .min_w(px(0.))
-            .h(px(32.))
-            .px_3()
-            .flex()
-            .items_center()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().input)
-            .bg(cx.theme().muted)
-            .cursor_not_allowed()
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(middle_ellipsis(&value, 48)),
-            ),
-    )
-    .into_any_element()
+fn button_with_enabled_state(button: Button, enabled: bool) -> Button {
+    if enabled {
+        button.cursor_pointer()
+    } else {
+        button.disabled(true).cursor_not_allowed()
+    }
 }
 
 fn text_block(text: impl Into<SharedString>, color: gpui::Hsla) -> gpui::Div {
@@ -1489,41 +1408,6 @@ fn device_row_border(state: DeviceRowState, cx: &mut Context<FastHeartApp>) -> g
     }
 }
 
-fn readonly_interval_segment(
-    secs: u64,
-    selected: bool,
-    cx: &mut Context<FastHeartApp>,
-) -> impl IntoElement {
-    div()
-        .min_w(px(48.))
-        .h(px(32.))
-        .px_2()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(if selected {
-            cx.theme().primary.opacity(0.38)
-        } else {
-            cx.theme().border.opacity(0.5)
-        })
-        .bg(if selected {
-            cx.theme().primary.opacity(0.14)
-        } else {
-            cx.theme().muted.opacity(0.58)
-        })
-        .text_size(px(14.))
-        .font_semibold()
-        .line_height(px(18.))
-        .text_color(if selected {
-            cx.theme().foreground
-        } else {
-            cx.theme().muted_foreground.opacity(0.68)
-        })
-        .child(format!("{secs}s"))
-}
-
 fn config_label(text: &'static str, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
     div()
         .w(px(96.))
@@ -1545,23 +1429,14 @@ fn config_row(
         .child(div().flex_1().min_w(px(0.)).child(input))
 }
 
-fn config_inline_message(
-    message: String,
-    state: &ConfigState,
-    cx: &mut Context<FastHeartApp>,
-) -> impl IntoElement {
-    let is_error = matches!(state, ConfigState::Invalid(_));
-
+fn config_inline_error(message: String, cx: &mut Context<FastHeartApp>) -> impl IntoElement {
     div()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
         .text_xs()
         .line_height(relative(1.0))
-        .text_color(match is_error {
-            true => cx.theme().red,
-            false => cx.theme().yellow,
-        })
+        .text_color(cx.theme().red)
         .truncate()
         .child(message)
 }

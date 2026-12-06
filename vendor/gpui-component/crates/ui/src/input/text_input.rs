@@ -242,7 +242,7 @@ impl RenderOnce for TextInput {
         });
 
         let state = self.state.read(cx);
-        let focused = state.focus_handle.is_focused(window);
+        let focused = !state.disabled && state.focus_handle.is_focused(window);
         let gap_x = match self.size {
             Size::Small => px(4.),
             Size::Large => px(8.),
@@ -269,10 +269,10 @@ impl RenderOnce for TextInput {
             .id(("input", self.state.entity_id()))
             .flex()
             .key_context(crate::input::CONTEXT)
-            .track_focus(&state.focus_handle.clone())
-            .tab_index(self.tab_index)
             .when(!state.disabled, |this| {
-                this.on_action(window.listener_for(&self.state, InputState::backspace))
+                this.track_focus(&state.focus_handle)
+                    .tab_index(self.tab_index)
+                    .on_action(window.listener_for(&self.state, InputState::backspace))
                     .on_action(window.listener_for(&self.state, InputState::delete))
                     .on_action(
                         window.listener_for(&self.state, InputState::delete_to_beginning_of_line),
@@ -328,30 +328,38 @@ impl RenderOnce for TextInput {
             .on_action(window.listener_for(&self.state, InputState::copy))
             .on_action(window.listener_for(&self.state, InputState::on_action_search))
             .on_key_down(window.listener_for(&self.state, InputState::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                window.listener_for(&self.state, InputState::on_mouse_down),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                window.listener_for(&self.state, InputState::on_mouse_down),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                window.listener_for(&self.state, InputState::on_mouse_up),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                window.listener_for(&self.state, InputState::on_mouse_up),
-            )
-            .on_mouse_move(window.listener_for(&self.state, InputState::on_mouse_move))
+            .when(!state.disabled, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    window.listener_for(&self.state, InputState::on_mouse_down),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    window.listener_for(&self.state, InputState::on_mouse_down),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    window.listener_for(&self.state, InputState::on_mouse_up),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    window.listener_for(&self.state, InputState::on_mouse_up),
+                )
+                .on_mouse_move(window.listener_for(&self.state, InputState::on_mouse_move))
+            })
             .on_scroll_wheel(window.listener_for(&self.state, InputState::on_scroll_wheel))
             .size_full()
             .line_height(LINE_HEIGHT)
             .input_px(self.size)
             .input_py(self.size)
             .input_h(self.size)
-            .cursor_text()
+            .map(|this| {
+                if state.disabled {
+                    this.cursor_not_allowed()
+                } else {
+                    this.cursor_text()
+                }
+            })
             .text_size(font_size)
             .items_center()
             .when(state.mode.is_multi_line(), |this| {

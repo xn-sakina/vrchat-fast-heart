@@ -100,7 +100,6 @@ pub mod keys {
     pub const UI_HEART_RATE: &str = "ui.heart_rate";
     pub const UI_RECENT_HEART_RATE: &str = "ui.recent_heart_rate";
     pub const UI_POINTS: &str = "ui.points";
-    pub const UI_REPORTING_LOCKS_CONFIG: &str = "ui.reporting_locks_config";
     pub const UI_REPORT_INTERVAL: &str = "ui.report_interval";
     pub const UI_SAVE_CONFIG: &str = "ui.save_config";
     pub const UI_CANCEL_CHANGES: &str = "ui.cancel_changes";
@@ -370,7 +369,6 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::UI_HEART_RATE => Some("Heart Rate"),
         keys::UI_RECENT_HEART_RATE => Some("Recent heart-rate trend"),
         keys::UI_POINTS => Some("{current}/{limit} points"),
-        keys::UI_REPORTING_LOCKS_CONFIG => Some("Sending heart rate. Config inputs are locked."),
         keys::UI_REPORT_INTERVAL => Some("Report interval"),
         keys::UI_SAVE_CONFIG => Some("Save Config"),
         keys::UI_CANCEL_CHANGES => Some("Cancel Changes"),
@@ -614,7 +612,6 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::UI_HEART_RATE => Some("心率"),
         keys::UI_RECENT_HEART_RATE => Some("最近心率波动"),
         keys::UI_POINTS => Some("{current}/{limit} 点"),
-        keys::UI_REPORTING_LOCKS_CONFIG => Some("正在发送心率，配置输入已锁定。"),
         keys::UI_REPORT_INTERVAL => Some("上报间隔"),
         keys::UI_SAVE_CONFIG => Some("保存配置"),
         keys::UI_CANCEL_CHANGES => Some("取消修改"),
