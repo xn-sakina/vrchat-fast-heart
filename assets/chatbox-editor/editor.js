@@ -1,4 +1,5 @@
 import { javascript } from "@codemirror/lang-javascript";
+import { linter, setDiagnostics, setDiagnosticsEffect } from "@codemirror/lint";
 import { Compartment, EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { basicSetup, EditorView } from "codemirror";
@@ -15,7 +16,12 @@ const theme = EditorView.theme({
 
 const view = new EditorView({
   doc: code,
-  extensions: [basicSetup, javascript(), dark ? oneDark : [], theme, editable.of(editMode(enabled))],
+  extensions: [
+    basicSetup, javascript(), dark ? oneDark : [], theme, editable.of(editMode(enabled)),
+    linter(null),
+    EditorState.transactionExtender.of((tr) =>
+      tr.docChanged ? { effects: setDiagnosticsEffect.of([]) } : null),
+  ],
   parent: document.querySelector("#editor"),
 });
 
@@ -29,6 +35,17 @@ window.chatboxEditor = {
   setEnabled(value) {
     view.dispatch({ effects: editable.reconfigure(editMode(value)) });
     view.dom.toggleAttribute("inert", !value);
+  },
+  showSyntaxError({ line, column, message }) {
+    const { doc } = view.state;
+    const row = doc.line(Math.min(line, doc.lines));
+    const position = Math.min(row.from + column - 1, row.to);
+    const mark = Math.max(row.from, Math.min(position, row.to - 1));
+    const word = view.state.wordAt(mark);
+    const from = word?.from ?? mark;
+    const to = word?.to ?? Math.min(mark + 1, row.to);
+    view.dispatch(setDiagnostics(view.state, [{ from, to, severity: "error", message }]));
+    view.dispatch({ effects: EditorView.scrollIntoView(from) });
   },
 };
 

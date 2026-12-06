@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use gpui::{px, AppContext as _, Context, Entity, ScrollHandle, UniformListScrollHandle, Window};
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
 use crate::chatbox::{ChatboxProgram, ChatboxSettings};
 use crate::chatbox_editor::ChatboxInputs;
+use crate::chatbox_script::Script;
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
@@ -134,6 +135,10 @@ pub enum AppEvent {
         target: String,
     },
     OscBatchSendFailed(String),
+    ChatboxCodeFailed {
+        program: Weak<ChatboxProgram>,
+        error: String,
+    },
     Log(LogLevel, String),
 }
 
@@ -230,6 +235,7 @@ pub struct FastHeartApp {
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
     pub(crate) next_chatbox_inputs: Option<ChatboxInputs>,
+    pub(crate) chatbox_error: Option<gpui::SharedString>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
@@ -423,6 +429,7 @@ impl FastHeartApp {
             path_input,
             batch_osc_input,
             next_chatbox_inputs,
+            chatbox_error: None,
             batch_osc_feedback: None,
             batch_osc_sending: false,
             main_scroll_handle: ScrollHandle::new(),
@@ -439,8 +446,7 @@ impl FastHeartApp {
         app
     }
 
-    // Keep processing events while a modal is open. Only invalidate the window
-    // for events that can change the controls in the OSC debug modal.
+    // Keep processing events while a modal is open and redraw its affected controls.
     fn drain_events(&mut self) -> bool {
         let mut modal_changed = false;
         while let Ok(event) = self.event_rx.try_recv() {
@@ -449,6 +455,7 @@ impl FastHeartApp {
                 AppEvent::OscBatchSent { .. }
                     | AppEvent::OscBatchSendFailed(_)
                     | AppEvent::ConfigSaved(_)
+                    | AppEvent::ChatboxCodeFailed { .. }
             );
             self.apply_event(event);
         }
@@ -753,6 +760,27 @@ impl FastHeartApp {
                 self.batch_osc_feedback = Some(BatchOscFeedback::Error(message.clone()));
                 self.push_log(LogLevel::Error, message);
             }
+            AppEvent::ChatboxCodeFailed { program, error } => {
+                let is_current = self
+                    .chatbox_tx
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| Weak::ptr_eq(&program, &Arc::downgrade(current)));
+                if is_current
+                    && self.chatbox_error.as_ref().map(|current| current.as_ref())
+                        != Some(error.as_str())
+                {
+                    self.push_log(
+                        LogLevel::Warn,
+                        i18n::tf(
+                            self.lang(),
+                            i18n::keys::CHATBOX_SEND_FAILED,
+                            &[("error", error.lines().next().unwrap_or_default().to_owned())],
+                        ),
+                    );
+                    self.chatbox_error = Some(error.into());
+                }
+            }
             AppEvent::Log(level, message) => {
                 self.push_log(level, message);
             }
@@ -889,23 +917,16 @@ impl FastHeartApp {
         self.report_handle = Some(handle);
     }
 
-    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings) {
-        let previous = &self.state.settings.chatbox;
-        let source_changed = if settings.code_mode {
-            previous.code != settings.code
-        } else {
-            previous.template != settings.template
-        };
-        if previous.enabled != settings.enabled
-            || previous.code_mode != settings.code_mode
-            || source_changed
-        {
-            let program = ChatboxProgram::from_settings(&settings);
-            if let Some(program) = &program {
-                program.prepare(&self.runtime);
-            }
-            self.chatbox_tx.send_replace(program);
+    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings, compiled: Option<Script>) {
+        self.chatbox_error = None;
+        let program = compiled
+            .filter(|_| settings.enabled && settings.code_mode)
+            .map(|compiled| Arc::new(ChatboxProgram::Code(Arc::new(compiled))))
+            .or_else(|| ChatboxProgram::from_settings(&settings));
+        if let Some(program) = &program {
+            program.prepare(&self.runtime);
         }
+        self.chatbox_tx.send_replace(program);
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
     }

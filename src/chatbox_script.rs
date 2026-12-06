@@ -21,6 +21,36 @@ const JS_STACK: i32 = 256 * 1024;
 const WASM_MEMORY: usize = 24 * 1024 * 1024;
 const INPUT_CAPACITY: usize = 256;
 const WORD_BYTES: usize = size_of::<i32>();
+const SCRIPT_FILENAME: &str = "chatbox.js";
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Serialize)]
+pub(crate) struct SyntaxDiagnostic {
+    line: usize,
+    column: usize,
+    message: String,
+}
+
+impl SyntaxDiagnostic {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        let message = format!("{error:#}");
+        let location = message.lines().find_map(|line| {
+            let (_, location) = line.split_once("chatbox.js:")?;
+            let mut numbers = location
+                .split(|ch: char| !ch.is_ascii_digit())
+                .filter(|part| !part.is_empty());
+            let line = numbers.next()?.parse::<usize>().ok()?;
+            let column = numbers.next().and_then(|value| value.parse().ok());
+            Some((line.saturating_sub(1).max(1), column.unwrap_or(1)))
+        });
+        let (line, column) = location.unwrap_or((1, 1));
+        Self {
+            line,
+            column,
+            message,
+        }
+    }
+}
 
 static QUICKJS: LazyLock<Result<Module, wasmi::Error>> = LazyLock::new(|| {
     let mut config = Config::default();
@@ -73,6 +103,41 @@ mod tests {
     }
 
     #[test]
+    fn validation_reports_source_location_without_running_top_level_code() {
+        let error = Script::validate("function render() {\n  const text = ;\n}")
+            .err()
+            .unwrap();
+        let diagnostic = SyntaxDiagnostic::from_error(&error);
+        assert_eq!(diagnostic.line, 2, "{}", diagnostic.message);
+        assert!(
+            diagnostic.message.contains("SyntaxError"),
+            "{}",
+            diagnostic.message
+        );
+
+        let script =
+            Script::validate("throw new Error('top-level error');\nfunction render() {}").unwrap();
+        let error = script.render(80, &[]).unwrap_err().to_string();
+        assert!(error.contains("Error: top-level error"), "{error}");
+        assert!(error.contains("chatbox.js:"), "{error}");
+    }
+
+    #[test]
+    fn render_preserves_error_type_message_and_stack() {
+        let script = Script::new(
+            "function fail() { throw new RangeError('test range'); }\nfunction render() { fail(); }",
+        );
+        let error = script.render(80, &[]).unwrap_err().to_string();
+        assert!(error.contains("RangeError: test range"), "{error}");
+        assert!(error.contains("at fail (chatbox.js:"), "{error}");
+        let primitive = Script::new("function render() { throw 'plain failure'; }");
+        assert_eq!(
+            primitive.render(80, &[]).unwrap_err().to_string(),
+            "plain failure"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn measure_default_script() {
         let script = Script::new(include_str!("chatbox_default.js"));
@@ -98,9 +163,17 @@ impl Script {
         }
     }
 
+    pub(crate) fn validate(source: &str) -> Result<Self> {
+        let compiled = Vm::compile(source)?;
+        Ok(Self {
+            source: source.into(),
+            cached: Mutex::new(Some(Ok(compiled))),
+        })
+    }
+
     pub(crate) fn prepare(&self) {
         if let Ok(mut cached) = self.cached.lock() {
-            cached.get_or_insert_with(|| self.compile());
+            let _ = self.prepare_cached(&mut cached);
         }
     }
 
@@ -109,10 +182,7 @@ impl Script {
             .cached
             .lock()
             .map_err(|_| anyhow!("JavaScript worker failed"))?;
-        let vm = cached
-            .get_or_insert_with(|| self.compile())
-            .as_mut()
-            .map_err(|error| anyhow!("{error}"))?;
+        let vm = self.prepare_cached(&mut cached)?;
         let result = vm.render(bpm, history);
         // A Wasm trap can leave the C engine midway through an operation.
         if result
@@ -133,8 +203,15 @@ impl Script {
         result
     }
 
-    fn compile(&self) -> Result<Vm, String> {
-        Vm::new(&self.source).map_err(|error| format!("{error:#}"))
+    fn prepare_cached<'a>(&self, cached: &'a mut Option<Result<Vm, String>>) -> Result<&'a mut Vm> {
+        let program = cached
+            .get_or_insert_with(|| Vm::compile(&self.source).map_err(|error| format!("{error:#}")));
+        if let Ok(vm) = program {
+            if let Err(error) = vm.start() {
+                *program = Err(format!("{error:#}"));
+            }
+        }
+        program.as_mut().map_err(|error| anyhow!("{error}"))
     }
 }
 
@@ -157,10 +234,11 @@ struct Vm {
     render: i32,
     undefined: i32,
     scratch: i32,
+    bytecode: Option<(i32, i32)>,
 }
 
 impl Vm {
-    fn new(source: &str) -> Result<Self> {
+    fn compile(source: &str) -> Result<Self> {
         ensure!(
             source.len() <= MAX_CODE_BYTES,
             "JavaScript source exceeds 32 KiB"
@@ -208,6 +286,7 @@ impl Vm {
             render: 0,
             undefined: 0,
             scratch: 0,
+            bytecode: None,
         };
         vm.call::<_, ()>("_initialize", ())?;
         ensure!(
@@ -228,18 +307,37 @@ impl Vm {
             "(function(parse, make) {{ const run = make(); return typeof run === 'function' ? input => run(parse(input)) : undefined; }})(JSON.parse, function() {{\n{source}\n;return typeof render === 'undefined' ? undefined : render;\n}})"
         );
         let code = vm.write(script.as_bytes())?;
-        let name = vm.write(b"chatbox.js")?;
-        let value = vm.call("qjs_eval", (code, script.len() as i32, name, 0_i32))?;
+        let name = vm.write(SCRIPT_FILENAME.as_bytes())?;
+        let bytecode: i32 = vm.call(
+            "qjs_compile",
+            (code, script.len() as i32, name, 0_i32, 1_i32, vm.scratch),
+        )?;
         vm.call::<_, ()>("wasm_free", name)?;
         vm.call::<_, ()>("wasm_free", code)?;
-        vm.check_exception(value)
-            .context("Could not initialize JavaScript")?;
+        if bytecode == 0 {
+            return Err(vm.take_exception()?);
+        }
+        let mut len = [0; WORD_BYTES];
+        vm.memory.read(&vm.store, vm.scratch as usize, &mut len)?;
+        vm.bytecode = Some((bytecode, i32::from_le_bytes(len)));
+        Ok(vm)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let Some((bytecode, len)) = self.bytecode.take() else {
+            return Ok(());
+        };
+        self.store.set_fuel(INIT_FUEL)?;
+        self.store.data_mut().deadline = Instant::now() + INIT_TIME_LIMIT;
+        let value = self.call("qjs_eval_bytecode", (bytecode, len))?;
+        self.call::<_, ()>("wasm_free", bytecode)?;
+        self.check_exception(value)?;
         ensure!(
-            vm.call::<_, i32>("qjs_is_function", value)? != 0,
+            self.call::<_, i32>("qjs_is_function", value)? != 0,
             "JavaScript must define render"
         );
-        vm.render = value;
-        Ok(vm)
+        self.render = value;
+        Ok(())
     }
 
     fn render(&mut self, bpm: u16, history: &[u16]) -> Result<String> {
@@ -267,7 +365,14 @@ impl Vm {
         self.call::<_, ()>("qjs_free_value", arg)?;
         self.check_exception(result)?;
         let text = if self.call::<_, i32>("qjs_is_string", result)? != 0 {
-            self.read_string(result)
+            self.read_string(result, |bytes| {
+                limit_chars(bytes.utf8_chunks().flat_map(|chunk| {
+                    chunk
+                        .valid()
+                        .chars()
+                        .chain((!chunk.invalid().is_empty()).then_some('\u{fffd}'))
+                }))
+            })
         } else {
             Err(anyhow!("JavaScript render must return a string"))
         };
@@ -294,18 +399,68 @@ impl Vm {
         if self.call::<_, i32>("qjs_is_exception", value)? == 0 {
             return Ok(());
         }
-        let exception: i32 = self.call("qjs_get_exception", ())?;
         self.call::<_, ()>("qjs_free_value", value)?;
-        // A hostile exception can define getters or toString in the guest.
-        // Report the error without calling any of them.
-        self.call::<_, ()>("qjs_free_value", exception)?;
-        if Instant::now() >= self.store.data().deadline {
-            bail!("JavaScript execution timed out");
-        }
-        bail!("JavaScript raised an exception");
+        Err(self.take_exception()?)
     }
 
-    fn read_string(&mut self, value: i32) -> Result<String> {
+    fn take_exception(&mut self) -> Result<anyhow::Error> {
+        let exception: i32 = self.call("qjs_get_exception", ())?;
+        ensure!(exception != 0, "JavaScript raised an exception");
+        let expired = Instant::now() >= self.store.data().deadline;
+        // Error access stays inside the guest and its original fuel and
+        // deadline, including if a script supplies a getter or Proxy.
+        let description = if expired {
+            Ok(String::new())
+        } else {
+            self.describe_exception(exception)
+        };
+        self.call::<_, ()>("qjs_free_value", exception)?;
+        if Instant::now() >= self.store.data().deadline {
+            return Ok(anyhow!("JavaScript execution timed out"));
+        }
+        match description {
+            Ok(text) if !text.is_empty() => Ok(anyhow!("{text}")),
+            Err(error) if error.is::<wasmi::Error>() => Err(error),
+            _ => Ok(anyhow!("JavaScript raised an exception")),
+        }
+    }
+
+    fn describe_exception(&mut self, exception: i32) -> Result<String> {
+        if self.call::<_, i32>("qjs_is_error", exception)? == 0 {
+            return self.read_string(exception, error_text);
+        }
+        let name = self.error_property(exception, b"name")?;
+        let message = self.error_property(exception, b"message")?;
+        let stack = self.error_property(exception, b"stack")?;
+        let heading = match (name.is_empty(), message.is_empty()) {
+            (_, true) => name,
+            (true, false) => message,
+            (false, false) => format!("{name}: {message}"),
+        };
+        if heading.is_empty() || stack.trim_start().starts_with(&heading) {
+            Ok(stack)
+        } else if stack.is_empty() {
+            Ok(heading)
+        } else {
+            Ok(format!("{heading}\n{}", stack.trim_end()))
+        }
+    }
+
+    fn error_property(&mut self, exception: i32, key: &[u8]) -> Result<String> {
+        let key = self.write(key)?;
+        let value: i32 = self.call("qjs_get_prop_string", (exception, key))?;
+        self.call::<_, ()>("wasm_free", key)?;
+        ensure!(value != 0, "Could not inspect JavaScript error");
+        let text = if self.call::<_, i32>("qjs_is_string", value)? != 0 {
+            self.read_string(value, error_text)
+        } else {
+            Ok(String::new())
+        };
+        self.call::<_, ()>("qjs_free_value", value)?;
+        text
+    }
+
+    fn read_string(&mut self, value: i32, decode: impl FnOnce(&[u8]) -> String) -> Result<String> {
         let ptr: i32 = self.call("qjs_get_string_len", (value, self.scratch))?;
         ensure!(ptr > 0, "QuickJS could not convert the return value");
         let mut len = [0; WORD_BYTES];
@@ -320,15 +475,16 @@ impl Vm {
             .data(&self.store)
             .get(start..end)
             .context("Invalid QuickJS string")?;
-        // Bound the output while reading guest memory, including embedded NULs
-        // and lone UTF-16 surrogates encoded by QuickJS as WTF-8.
-        let text = limit_chars(bytes.utf8_chunks().flat_map(|chunk| {
-            chunk
-                .valid()
-                .chars()
-                .chain((!chunk.invalid().is_empty()).then_some('\u{fffd}'))
-        }));
+        let text = decode(bytes);
         self.call::<_, ()>("qjs_free_cstring", ptr)?;
         Ok(text)
     }
+}
+
+fn error_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_ERROR_BYTES)]).into_owned();
+    if bytes.len() > MAX_ERROR_BYTES {
+        text.push('…');
+    }
+    text
 }

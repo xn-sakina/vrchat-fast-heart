@@ -1,6 +1,7 @@
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
+const cargoOutput = process.argv[2];
 const { metafile } = await build({
   entryPoints: ["editor.js"],
   bundle: true,
@@ -8,8 +9,10 @@ const { metafile } = await build({
   target: ["safari14", "chrome100"],
   supported: { destructuring: true },
   metafile: true,
-  outfile: "editor.bundle.js",
+  outfile: cargoOutput ?? "editor.bundle.js",
 });
+
+if (cargoOutput) process.exit(0);
 
 const bundledPackages = new Set(["quickjs-wasi"]);
 for (const path of Object.keys(metafile.inputs)) {

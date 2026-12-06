@@ -4,7 +4,8 @@ use futures::{future::Either, pin_mut};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -20,6 +21,7 @@ use crate::app::FastHeartApp;
 use crate::chatbox::{
     self, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
 };
+use crate::chatbox_script::{Script, SyntaxDiagnostic};
 use crate::chatbox_web_editor::WebCodeEditor;
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
 use crate::i18n::{self, keys};
@@ -107,7 +109,7 @@ struct ChatboxDraft {
     unknown_variable: bool,
     syntax: ChatboxSyntax,
     code_editor: Option<WebCodeEditor>,
-    tried_web_editor: bool,
+    code_editor_ready: bool,
     saving_code: bool,
     code_feedback: Option<&'static str>,
     _input_changes: [Subscription; 2],
@@ -158,31 +160,67 @@ impl ChatboxDraft {
             settings,
             template_length,
             code_editor: None,
-            tried_web_editor: false,
+            code_editor_ready: false,
             saving_code: false,
             code_feedback: None,
             _input_changes: [template_changes, code_changes],
         }
     }
 
-    fn show_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tried_web_editor {
-            self.tried_web_editor = true;
+    fn prewarm_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (editor, mut ready) =
             match WebCodeEditor::new(&self.settings.code, self.settings.enabled, window, cx) {
-                Ok(editor) => self.code_editor = Some(editor),
-                Err(error) => tracing::warn!(%error, "Using the native JavaScript editor"),
-            }
+                Ok(editor) => editor,
+                Err(error) => {
+                    tracing::warn!(%error, "Using the native JavaScript editor");
+                    return;
+                }
+            };
+        self.code_editor = Some(editor);
+        cx.notify();
+        let timeout = cx.background_executor().timer(Duration::from_secs(3));
+        cx.spawn_in(window, async move |draft, cx| {
+            let receive = ready.recv();
+            pin_mut!(receive);
+            let ready = matches!(
+                futures::future::select(receive, timeout).await,
+                Either::Left((Some(()), _))
+            );
+            let _ = cx.update(|_, cx| {
+                let _ = draft.update(cx, |draft, cx| {
+                    if draft.code_editor.is_none() {
+                        return;
+                    }
+                    if ready {
+                        draft.code_editor_ready = true;
+                        if draft.settings.code_mode {
+                            draft.show_code_editor(cx);
+                        }
+                    } else {
+                        draft.code_editor = None;
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn show_code_editor(&self, cx: &mut App) {
+        if !self.code_editor_ready {
+            return;
         }
         if let Some(editor) = &self.code_editor {
             editor.view.update(cx, |view, _| view.show());
-            if self.settings.enabled {
+            editor.set_enabled(self.settings.enabled && !self.saving_code, cx);
+            if self.settings.enabled && !self.saving_code {
                 editor.focus(cx);
             }
         }
     }
 
     fn hide_code_editor(&self, cx: &mut App) {
-        if let Some(editor) = &self.code_editor {
+        if let Some(editor) = self.code_editor.as_ref().filter(|_| self.code_editor_ready) {
             editor.view.update(cx, |view, _| view.hide());
         }
     }
@@ -191,7 +229,10 @@ impl ChatboxDraft {
 impl FastHeartApp {
     pub(crate) fn render_chatbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.state.settings.chatbox.enabled;
-        let hint = if enabled {
+        let has_error = self.chatbox_error.is_some();
+        let hint = if has_error {
+            keys::CHATBOX_CODE_RUNTIME_HINT
+        } else if enabled {
             keys::CHATBOX_ENABLED_HINT
         } else {
             keys::CHATBOX_HINT
@@ -218,7 +259,11 @@ impl FastHeartApp {
                         .rounded_full()
                         .border_1()
                         .border_color(cx.theme().background)
-                        .bg(cx.theme().green),
+                        .bg(if has_error {
+                            cx.theme().red
+                        } else {
+                            cx.theme().green
+                        }),
                 )
             })
     }
@@ -233,23 +278,25 @@ impl FastHeartApp {
             .take()
             .unwrap_or_else(|| ChatboxInputs::new(&settings, window, cx));
         let input_focus = inputs.active(settings.code_mode).focus_handle(cx);
-        let code_mode = settings.code_mode;
         let draft = cx.new(|cx| ChatboxDraft::new(settings, &inputs, window, cx));
         let switch_focus = cx.focus_handle();
 
         let close_draft = draft.clone();
-        let open_draft = draft.clone();
+        let open_draft = draft.downgrade();
         window.open_modal(cx, move |modal, _, cx| {
             let current = draft.read(cx);
             let enabled = current.settings.enabled;
             let code_mode = current.settings.code_mode;
             let input = inputs.active(code_mode).clone();
+            let runtime_error = app.read(cx).chatbox_error.clone();
             let web_view = current
                 .code_editor
                 .as_ref()
-                .filter(|_| code_mode)
+                .filter(|_| code_mode && current.code_editor_ready)
                 .map(|editor| editor.view.clone());
             let native_editor = web_view.is_none();
+            let native_read_only =
+                !enabled || current.saving_code || (code_mode && current.code_editor.is_some());
             let theme = cx.theme();
             let length = current.template_length;
             let source = if code_mode {
@@ -311,10 +358,11 @@ impl FastHeartApp {
                                         .on_click(move |checked, window, cx| {
                                             switch_draft.update(cx, |draft, cx| {
                                                 draft.settings.enabled = *checked;
-                                                if let Some(editor) = draft
-                                                    .code_editor
-                                                    .as_ref()
-                                                    .filter(|_| draft.settings.code_mode)
+                                                if let Some(editor) =
+                                                    draft.code_editor.as_ref().filter(|_| {
+                                                        draft.settings.code_mode
+                                                            && draft.code_editor_ready
+                                                    })
                                                 {
                                                     editor.set_enabled(*checked, cx);
                                                     if *checked {
@@ -356,12 +404,12 @@ impl FastHeartApp {
                                                 .checked(code_mode)
                                                 .label(i18n::t(language, keys::CHATBOX_CODE_MODE))
                                                 .disabled(!enabled || saving_code)
-                                                .on_click(move |checked, window, cx| {
+                                                .on_click(move |checked, _, cx| {
                                                     mode_draft.update(cx, |draft, cx| {
                                                         draft.settings.code_mode = *checked;
                                                         draft.code_feedback = None;
                                                         if *checked {
-                                                            draft.show_code_editor(window, cx);
+                                                            draft.show_code_editor(cx);
                                                         } else {
                                                             draft.hide_code_editor(cx);
                                                         }
@@ -389,8 +437,12 @@ impl FastHeartApp {
                                             element.child(
                                                 osc_editor(&input)
                                                     .line_height(px(19.))
-                                                    .disabled(!enabled)
-                                                    .tab_index(if enabled { 0 } else { -1 }),
+                                                    .disabled(native_read_only)
+                                                    .tab_index(if native_read_only {
+                                                        -1
+                                                    } else {
+                                                        0
+                                                    }),
                                             )
                                         })
                                         .when(!enabled && native_editor, |div| {
@@ -424,7 +476,32 @@ impl FastHeartApp {
                                                     .child(format!("{length}/{MAX_LENGTH}")),
                                             )
                                         }),
-                                ),
+                                )
+                                .when_some(runtime_error, |field, error| {
+                                    field.child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(field_label(
+                                                i18n::t(language, keys::CHATBOX_CODE_RUNTIME_ERROR),
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("chatbox-run-error")
+                                                    .w_full()
+                                                    .h(px(84.))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .overflow_y_scroll()
+                                                    .text_xs()
+                                                    .font_family(OSC_EDITOR_FONT)
+                                                    .line_height(px(18.))
+                                                    .child(error),
+                                            ),
+                                    )
+                                }),
                         ),
                 )
                 .footer(move |_, _, _, _| {
@@ -456,16 +533,12 @@ impl FastHeartApp {
                 })
         });
 
-        if code_mode {
-            open_draft.update(cx, |draft, cx| {
-                draft.show_code_editor(window, cx);
-                if initially_enabled && draft.code_editor.is_none() {
-                    input_focus.focus(window);
-                }
-            });
-        } else if initially_enabled {
+        if initially_enabled {
             input_focus.focus(window);
         }
+        window.defer(cx, move |window, cx| {
+            let _ = open_draft.update(cx, |draft, cx| draft.prewarm_code_editor(window, cx));
+        });
     }
 }
 
@@ -476,11 +549,13 @@ fn save_draft(
     cx: &mut App,
 ) {
     let current = draft.read(cx);
-    let Some(editor) = current.code_editor.as_ref() else {
-        commit_draft(current.settings.clone(), draft, app, window, cx);
-        return;
-    };
-    let Ok(mut response) = editor.read_source(cx) else {
+    let mut settings = current.settings.clone();
+    let saved_code = app.read(cx).state.settings.chatbox.code.clone();
+    let editor = current
+        .code_editor
+        .as_ref()
+        .filter(|_| current.code_editor_ready);
+    let Ok(response) = editor.map(|editor| editor.read_source(cx)).transpose() else {
         draft.update(cx, |draft, cx| {
             draft.code_feedback = Some(keys::CHATBOX_CODE_READ_FAILED);
             cx.notify();
@@ -500,58 +575,79 @@ fn save_draft(
     let timeout = cx.background_executor().timer(Duration::from_secs(2));
     window
         .spawn(cx, async move |cx| {
-            let receive = response.recv();
-            pin_mut!(receive);
-            let source = match futures::future::select(receive, timeout).await {
-                Either::Left((Some(json), _)) => serde_json::from_str::<String>(&json).ok(),
-                _ => None,
-            };
+            let result = async {
+                if let Some(mut response) = response {
+                    let receive = response.recv();
+                    pin_mut!(receive);
+                    settings.code = match futures::future::select(receive, timeout).await {
+                        Either::Left((Some(json), _)) => serde_json::from_str::<String>(&json).ok(),
+                        _ => None,
+                    }
+                    .ok_or(SaveCodeError::Message(keys::CHATBOX_CODE_READ_FAILED))?;
+                }
+                if !settings.code_mode && settings.code == saved_code {
+                    return Ok(None);
+                }
+                if settings.code_mode && settings.code.trim().is_empty() {
+                    return Err(SaveCodeError::Message(keys::CHATBOX_CODE_EMPTY));
+                }
+                if settings.code.len() > MAX_CODE_BYTES {
+                    return Err(SaveCodeError::Message(keys::CHATBOX_CODE_TOO_LONG));
+                }
+                let code = settings.code.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        Script::validate(&code).map(Some).map_err(|error| {
+                            SaveCodeError::Syntax(SyntaxDiagnostic::from_error(&error))
+                        })
+                    })
+                    .await
+            }
+            .await;
             let _ = cx.update(|window, cx| {
                 let (Some(draft), Some(app)) = (draft.upgrade(), app.upgrade()) else {
                     return;
                 };
-                let current = draft.read(cx);
-                if !current.saving_code {
+                if !draft.read(cx).saving_code {
                     return;
                 }
-                let feedback = match &source {
-                    None => Some(keys::CHATBOX_CODE_READ_FAILED),
-                    Some(source) if current.settings.code_mode && source.trim().is_empty() => {
-                        Some(keys::CHATBOX_CODE_EMPTY)
-                    }
-                    Some(source) if source.len() > MAX_CODE_BYTES => {
-                        Some(keys::CHATBOX_CODE_TOO_LONG)
-                    }
-                    Some(_) => None,
-                };
-                if let Some(feedback) = feedback {
-                    draft.update(cx, |draft, cx| {
+                match result {
+                    Ok(compiled) => commit_draft(settings, compiled, &draft, &app, window, cx),
+                    Err(error) => draft.update(cx, |draft, cx| {
                         draft.saving_code = false;
-                        draft.code_feedback = Some(feedback);
+                        draft.code_feedback = Some(match &error {
+                            SaveCodeError::Message(message) => *message,
+                            SaveCodeError::Syntax(_) => keys::CHATBOX_CODE_SYNTAX_ERROR,
+                        });
                         if let Some(editor) = &draft.code_editor {
                             editor.set_enabled(draft.settings.enabled, cx);
+                            if let SaveCodeError::Syntax(diagnostic) = &error {
+                                editor.show_syntax_error(diagnostic, cx);
+                            }
                         }
                         cx.notify();
-                    });
-                } else if let Some(source) = source {
-                    let mut settings = current.settings.clone();
-                    settings.code = source;
-                    commit_draft(settings, &draft, &app, window, cx);
+                    }),
                 }
             });
         })
         .detach();
 }
 
+enum SaveCodeError {
+    Message(&'static str),
+    Syntax(SyntaxDiagnostic),
+}
+
 fn commit_draft(
     settings: ChatboxSettings,
+    compiled: Option<Script>,
     draft: &Entity<ChatboxDraft>,
     app: &Entity<FastHeartApp>,
     window: &mut Window,
     cx: &mut App,
 ) {
     app.update(cx, |app, cx| {
-        app.save_chatbox(settings);
+        app.save_chatbox(settings, compiled);
         cx.notify();
     });
     close_code_editor(draft, cx);
@@ -563,6 +659,7 @@ fn close_code_editor(draft: &Entity<ChatboxDraft>, cx: &mut App) {
     draft.update(cx, |draft, cx| {
         draft.saving_code = false;
         draft.hide_code_editor(cx);
+        draft.code_editor = None;
     });
 }
 

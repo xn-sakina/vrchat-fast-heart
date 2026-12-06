@@ -12,6 +12,7 @@ ICNS_PATH="${RESOURCES_DIR}/AppIcon.icns"
 ICON_BASE_PNG="${ROOT_DIR}/target/release/AppIcon-1024.png"
 
 cd "${ROOT_DIR}"
+npm ci --prefix assets/chatbox-editor --ignore-scripts --no-audit --no-fund
 cargo build --release --bin vrchat-fast-heart
 
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"

@@ -28,6 +28,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -75,6 +79,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2

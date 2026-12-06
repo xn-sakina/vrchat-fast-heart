@@ -1,4 +1,5 @@
 fn main() {
+    build_chatbox_editor();
     println!("cargo:rerun-if-changed=assets/windows.rc");
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
 
@@ -7,4 +8,28 @@ fn main() {
             .manifest_optional()
             .unwrap();
     }
+}
+
+fn build_chatbox_editor() {
+    let editor = std::path::Path::new("assets/chatbox-editor");
+    for input in [
+        "editor.js",
+        "build.mjs",
+        "package.json",
+        "package-lock.json",
+    ] {
+        println!("cargo:rerun-if-changed={}", editor.join(input).display());
+    }
+    let bundle =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("chatbox-editor.js");
+    let status = std::process::Command::new("node")
+        .current_dir(editor)
+        .args(["build.mjs"])
+        .arg(bundle)
+        .status()
+        .expect("Building the chatbox editor requires Node.js");
+    assert!(
+        status.success(),
+        "Could not build the chatbox editor. Run npm ci --prefix assets/chatbox-editor"
+    );
 }
