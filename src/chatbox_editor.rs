@@ -160,7 +160,7 @@ impl ChatboxDraft {
             );
             let diagnostic = if ready { diagnostic.await } else { None };
             if let Some(diagnostic) = &diagnostic {
-                ready = match cx.update(|_, cx| editor.show_syntax_error(diagnostic, cx)) {
+                ready = match cx.update(|_, cx| editor.show_syntax_error(diagnostic, false, cx)) {
                     Ok(Ok(mut response)) => {
                         let timer = cx.background_executor().timer(Duration::from_secs(2));
                         let receive = Box::pin(response.recv());
@@ -331,9 +331,11 @@ impl FastHeartApp {
                                     Switch::new("chatbox-enabled")
                                         .flex_none()
                                         .checked(enabled)
-                                        .disabled(saving_code)
                                         .on_click(move |checked, window, cx| {
                                             switch_draft.update(cx, |draft, cx| {
+                                                if draft.saving_code {
+                                                    return;
+                                                }
                                                 draft.settings.enabled = *checked;
                                                 if let Some(editor) = draft.code_editor.ready()
                                                     .filter(|_| draft.settings.code_mode)
@@ -377,9 +379,12 @@ impl FastHeartApp {
                                             Switch::new("chatbox-code-mode")
                                                 .checked(code_mode)
                                                 .label(i18n::t(language, keys::CHATBOX_CODE_MODE))
-                                                .disabled(!enabled || saving_code)
+                                                .disabled(!enabled)
                                                 .on_click(move |checked, window, cx| {
                                                     mode_draft.update(cx, |draft, cx| {
+                                                        if draft.saving_code {
+                                                            return;
+                                                        }
                                                         draft.settings.code_mode = *checked;
                                                         if *checked {
                                                             draft.show_code_editor(window, cx);
@@ -537,6 +542,9 @@ fn save_draft(
     cx: &mut App,
 ) {
     let current = draft.read(cx);
+    if current.saving_code {
+        return;
+    }
     let mut settings = current.settings.clone();
     let saved_code = app.read(cx).state.settings.chatbox.code.clone();
     let editor = current.code_editor.ready();
@@ -607,10 +615,15 @@ fn save_draft(
                             SaveCodeError::Message(message) => *message,
                             SaveCodeError::Syntax(_) => keys::CHATBOX_CODE_SYNTAX_ERROR,
                         });
+                        if matches!(&error, SaveCodeError::Syntax(_)) && !draft.settings.code_mode {
+                            draft.settings.code_mode = true;
+                            draft.show_code_editor(window, cx);
+                        }
                         if let Some(editor) = draft.code_editor.ready() {
                             editor.set_enabled(draft.settings.enabled, cx);
                             if let SaveCodeError::Syntax(diagnostic) = &error {
-                                let _ = editor.show_syntax_error(diagnostic, cx);
+                                editor.focus(window, cx);
+                                let _ = editor.show_syntax_error(diagnostic, true, cx);
                             }
                         }
                         cx.notify();

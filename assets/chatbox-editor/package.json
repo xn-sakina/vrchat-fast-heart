@@ -1,8 +1,10 @@
 {
   "name": "vrchat-fast-heart-chatbox-editor",
   "private": true,
+  "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "monaco-editor": "0.58.0",

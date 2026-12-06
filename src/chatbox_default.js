@@ -1,3 +1,9 @@
+/**
+ * Builds an OSC chat message for the current heart-rate reading.
+ * bpm is the current heart rate in beats per minute.
+ * bpm_history contains up to 16 recent readings, oldest first, including bpm.
+ * Return the message as a string. Messages longer than 144 characters are truncated.
+ */
 function render({ bpm, bpm_history }) {
   let trend = "";
   if (bpm_history.length >= 3) {

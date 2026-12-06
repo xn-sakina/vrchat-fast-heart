@@ -2,8 +2,9 @@ import { editor, languages, MarkerSeverity, Range, Uri } from "monaco-editor";
 import { javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
 import { language } from "monaco-editor/languages/definitions/javascript/javascript.js";
 import { defineGitHubThemes } from "./github-theme.js";
+import { installMacInput } from "./macos-input.js";
 
-const { code, dark, enabled } = JSON.parse(document.querySelector("#settings").textContent);
+const { code, dark, enabled, macOS } = JSON.parse(document.querySelector("#settings").textContent);
 const container = document.querySelector("#editor");
 const diagnostics = "chatbox-syntax";
 const workerUrls = new Map();
@@ -41,7 +42,9 @@ const view = editor.create(container, {
   readOnly: !enabled,
   renderValidationDecorations: "on",
   editContext: false,
-  wordWrap: "on",
+  wordWrap: "off",
+  lineNumbersMinChars: 2,
+  lineDecorationsWidth: 6,
   minimap: { enabled: false },
   stickyScroll: { enabled: false },
   scrollBeyondLastLine: false,
@@ -53,12 +56,21 @@ const view = editor.create(container, {
   find: { globalFindClipboard: false },
 });
 
+const macInput = macOS && installMacInput(container, view, model);
+
 let pendingReveal;
 let diagnosedValue;
 function revealDiagnostic() {
   if (!pendingReveal || view.getLayoutInfo().height === 0) return;
-  view.revealRangeInCenterIfOutsideViewport(pendingReveal);
+  const { range, focus } = pendingReveal;
   pendingReveal = undefined;
+  if (focus) {
+    view.setPosition(range.getStartPosition());
+    view.revealRangeInCenter(range);
+    view.focus();
+  } else {
+    view.revealRangeInCenterIfOutsideViewport(range);
+  }
 }
 
 view.onDidLayoutChange(revealDiagnostic);
@@ -70,6 +82,7 @@ model.onDidChangeContent(() => {
 });
 
 window.chatboxEditor = {
+  ...macInput,
   read() {
     return model.getValue();
   },
@@ -82,7 +95,7 @@ window.chatboxEditor = {
   setEnabled(value) {
     view.updateOptions({ readOnly: !value });
   },
-  showSyntaxError({ line, column, message }) {
+  showSyntaxError({ line, column, message }, focus) {
     // The QuickJS wrapper can report EOF on a line past the end of the script.
     let lineNumber = Math.min(line, model.getLineCount());
     while (lineNumber > 1 && !model.getLineContent(lineNumber).trim()) lineNumber--;
@@ -102,7 +115,7 @@ window.chatboxEditor = {
     );
     diagnosedValue = model.getValue();
     editor.setModelMarkers(model, diagnostics, [{ ...range, message, severity: MarkerSeverity.Error }]);
-    pendingReveal = range;
+    pendingReveal = { range, focus };
     revealDiagnostic();
     return true;
   },
