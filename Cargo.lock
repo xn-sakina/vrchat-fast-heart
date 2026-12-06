@@ -4645,6 +4645,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.0",
+ "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -7600,16 +7601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tree-sitter-javascript"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68204f2abc0627a90bdf06e605f5c470aa26fdcb2081ea553a04bdad756693f5"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
 name = "tree-sitter-json"
 version = "0.24.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7923,6 +7914,7 @@ name = "vrchat-fast-heart"
 version = "1.0.3"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "btleplug",
  "chrono",
  "core-graphics 0.24.0",
@@ -7933,6 +7925,9 @@ dependencies = [
  "handlebars",
  "image",
  "lb-wry",
+ "objc2 0.6.4",
+ "objc2-app-kit",
+ "objc2-foundation 0.3.2",
  "reqwest",
  "rosc",
  "serde",
@@ -7946,7 +7941,6 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-handlebars",
- "tree-sitter-javascript",
  "uuid",
  "wasmi",
  "wasmi_wasi",

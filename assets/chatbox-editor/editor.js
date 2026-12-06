@@ -2,6 +2,7 @@ import { javascript } from "@codemirror/lang-javascript";
 import { linter, setDiagnostics, setDiagnosticsEffect } from "@codemirror/lint";
 import { Compartment, EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
+import { openSearchPanel } from "@codemirror/search";
 import { basicSetup, EditorView } from "codemirror";
 
 const { code, dark, enabled } = JSON.parse(document.querySelector("#settings").textContent);
@@ -32,9 +33,12 @@ window.chatboxEditor = {
   focus() {
     view.focus();
   },
+  find() {
+    openSearchPanel(view);
+  },
   setEnabled(value) {
     view.dispatch({ effects: editable.reconfigure(editMode(value)) });
-    view.dom.toggleAttribute("inert", !value);
+    view.dom.classList.toggle("cm-chatbox-readonly", !value);
   },
   showSyntaxError({ line, column, message }) {
     const { doc } = view.state;
@@ -46,7 +50,9 @@ window.chatboxEditor = {
     const to = word?.to ?? Math.min(mark + 1, row.to);
     view.dispatch(setDiagnostics(view.state, [{ from, to, severity: "error", message }]));
     view.dispatch({ effects: EditorView.scrollIntoView(from) });
+    return true;
   },
 };
 
-view.dom.toggleAttribute("inert", !enabled);
+view.dom.classList.toggle("cm-chatbox-readonly", !enabled);
+window.addEventListener("load", () => window.ipc?.postMessage("ready"), { once: true });

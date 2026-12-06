@@ -121,6 +121,8 @@ pub mod keys {
     pub const CHATBOX_CODE: &str = "chatbox.code";
     pub const CHATBOX_CODE_EMPTY: &str = "chatbox.code_empty";
     pub const CHATBOX_CODE_READ_FAILED: &str = "chatbox.code_read_failed";
+    pub const CHATBOX_CODE_LOAD_FAILED: &str = "chatbox.code_load_failed";
+    pub const CHATBOX_CODE_RETRY: &str = "chatbox.code_retry";
     pub const CHATBOX_CODE_TOO_LONG: &str = "chatbox.code_too_long";
     pub const CHATBOX_CODE_SYNTAX_ERROR: &str = "chatbox.code_syntax_error";
     pub const CHATBOX_CODE_RUNTIME_HINT: &str = "chatbox.code_runtime_hint";
@@ -398,6 +400,8 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE => Some("JavaScript"),
         keys::CHATBOX_CODE_EMPTY => Some("Enter JavaScript before saving."),
         keys::CHATBOX_CODE_READ_FAILED => Some("Could not read the editor. Try saving again."),
+        keys::CHATBOX_CODE_LOAD_FAILED => Some("Could not load the JavaScript editor."),
+        keys::CHATBOX_CODE_RETRY => Some("Retry"),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript source exceeds 32 KiB."),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("Fix the syntax error before saving."),
         keys::CHATBOX_CODE_RUNTIME_HINT => Some("The script failed to run. Open the editor to review and fix it."),
@@ -649,6 +653,8 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE => Some("JavaScript"),
         keys::CHATBOX_CODE_EMPTY => Some("请输入 JavaScript 代码。"),
         keys::CHATBOX_CODE_READ_FAILED => Some("暂时无法读取编辑器，请再次保存。"),
+        keys::CHATBOX_CODE_LOAD_FAILED => Some("无法加载 JavaScript 编辑器。"),
+        keys::CHATBOX_CODE_RETRY => Some("重试"),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript 源码超出 32 KiB。"),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("有语法错误，请修复后再保存"),
         keys::CHATBOX_CODE_RUNTIME_HINT => Some("代码运行有错误，请查看并修复"),

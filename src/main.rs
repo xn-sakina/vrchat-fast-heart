@@ -36,6 +36,7 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app-icon.svg");
 const DEBUG_ICON_SVG: &[u8] = include_bytes!("../assets/icons/square-terminal.svg");
 const CHATBOX_ICON_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
+const LOADER_ICON_SVG: &[u8] = include_bytes!("../assets/icons/loader-circle.svg");
 
 struct AppAssets;
 
@@ -45,6 +46,7 @@ impl AssetSource for AppAssets {
             "app-icon.svg" => Some(Cow::Borrowed(APP_ICON_SVG)),
             "icons/square-terminal.svg" => Some(Cow::Borrowed(DEBUG_ICON_SVG)),
             "icons/message-square.svg" => Some(Cow::Borrowed(CHATBOX_ICON_SVG)),
+            "icons/loader-circle.svg" => Some(Cow::Borrowed(LOADER_ICON_SVG)),
             _ => None,
         })
     }
@@ -55,6 +57,7 @@ impl AssetSource for AppAssets {
                 SharedString::from("app-icon.svg"),
                 SharedString::from("icons/square-terminal.svg"),
                 SharedString::from("icons/message-square.svg"),
+                SharedString::from("icons/loader-circle.svg"),
             ]
         } else {
             Vec::new()

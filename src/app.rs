@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
 use crate::chatbox::{ChatboxProgram, ChatboxSettings};
-use crate::chatbox_editor::ChatboxInputs;
+use crate::chatbox_editor::new_chatbox_input;
 use crate::chatbox_script::Script;
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
@@ -234,7 +234,7 @@ pub struct FastHeartApp {
     pub(crate) port_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
-    pub(crate) next_chatbox_inputs: Option<ChatboxInputs>,
+    pub(crate) next_chatbox_input: Option<Entity<InputState>>,
     pub(crate) chatbox_error: Option<gpui::SharedString>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
@@ -340,7 +340,7 @@ impl FastHeartApp {
                 .placeholder("{\n  \"/avatar/parameters/Example\": true\n}")
                 .default_value(settings.debug_osc_json.clone())
         });
-        let next_chatbox_inputs = Some(ChatboxInputs::new(&settings.chatbox, window, cx));
+        let next_chatbox_input = Some(new_chatbox_input(&settings.chatbox.template, window, cx));
         let mut _subscriptions = vec![
             subscribe_input(cx, window, &host_input, |this, value| {
                 this.state.draft_settings.osc_host = value;
@@ -428,7 +428,7 @@ impl FastHeartApp {
             port_input,
             path_input,
             batch_osc_input,
-            next_chatbox_inputs,
+            next_chatbox_input,
             chatbox_error: None,
             batch_osc_feedback: None,
             batch_osc_sending: false,
