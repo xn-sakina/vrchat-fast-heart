@@ -2,9 +2,9 @@ use std::{rc::Rc, time::Duration};
 
 use gpui::{
     anchored, div, hsla, point, prelude::FluentBuilder, px, relative, Animation, AnimationExt as _,
-    AnyElement, App, Axis, Bounds, BoxShadow, ClickEvent, Div, Edges, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Point,
-    RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    AnyElement, App, Axis, BoxShadow, ClickEvent, Div, Edges, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, RenderOnce,
+    SharedString, StyleRefinement, Styled, Window,
 };
 use rust_i18n::t;
 
@@ -81,6 +81,7 @@ pub struct Modal {
     width: Pixels,
     max_width: Option<Pixels>,
     margin_top: Option<Pixels>,
+    centered: bool,
 
     on_close: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     on_ok: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>>,
@@ -116,6 +117,7 @@ impl Modal {
             margin_top: None,
             width: px(480.),
             max_width: None,
+            centered: false,
             overlay: true,
             keyboard: true,
             layer_ix: 0,
@@ -223,6 +225,12 @@ impl Modal {
     /// Set the top offset of the modal, defaults to None, will use the 1/10 of the viewport height.
     pub fn margin_top(mut self, margin_top: Pixels) -> Self {
         self.margin_top = Some(margin_top);
+        self
+    }
+
+    /// Centers the modal within the window, overriding the top offset.
+    pub fn centered(mut self) -> Self {
+        self.centered = true;
         self
     }
 
@@ -346,13 +354,17 @@ impl RenderOnce for Modal {
                 window_paddings.left + window_paddings.right,
                 window_paddings.top + window_paddings.bottom,
             );
-        let bounds = Bounds {
-            origin: Point::default(),
-            size: view_size,
+        let slide_distance = px(30.);
+        let (width, y) = if self.centered {
+            (self.width.min(view_size.width), -slide_distance)
+        } else {
+            let layer_offset = px(layer_ix as f32 * 16.);
+            (
+                self.width,
+                self.margin_top.unwrap_or(view_size.height / 10.) + layer_offset,
+            )
         };
-        let offset_top = px(layer_ix as f32 * 16.);
-        let y = self.margin_top.unwrap_or(view_size.height / 10.) + offset_top;
-        let x = bounds.center().x - self.width / 2.;
+        let x = (view_size.width - width) / 2.;
 
         let base_size = window.text_style().font_size;
         let rem_size = window.rem_size();
@@ -382,6 +394,9 @@ impl RenderOnce for Modal {
                     .id("modal")
                     .w(view_size.width)
                     .h(view_size.height)
+                    .when(self.centered, |this| {
+                        this.flex().items_center().justify_center()
+                    })
                     .when(self.overlay_visible, |this| {
                         this.occlude().bg(overlay_color(self.overlay, cx))
                     })
@@ -448,12 +463,11 @@ impl RenderOnce for Modal {
                                 })
                             })
                             // There style is high priority, can't be overridden.
-                            .absolute()
                             .occlude()
                             .relative()
-                            .left(x)
-                            .top(y)
-                            .w(self.width)
+                            .when(!self.centered, |this| this.left(x))
+                            .when(self.centered, |this| this.max_h(view_size.height))
+                            .w(width)
                             .when_some(self.max_width, |this, w| this.max_w(w))
                             .when_some(self.title, |this, title| {
                                 this.child(
@@ -504,7 +518,6 @@ impl RenderOnce for Modal {
                                 )
                             })
                             .with_animation("slide-down", animation.clone(), move |this, delta| {
-                                let y_offset = px(0.) + delta * px(30.);
                                 // This is equivalent to `shadow_xl` with an extra opacity.
                                 let shadow = vec![
                                     BoxShadow {
@@ -520,7 +533,7 @@ impl RenderOnce for Modal {
                                         spread_radius: px(-6.),
                                     },
                                 ];
-                                this.top(y + y_offset).shadow(shadow)
+                                this.top(y + delta * slide_distance).shadow(shadow)
                             }),
                     )
                     .with_animation("fade-in", animation, move |this, delta| this.opacity(delta)),

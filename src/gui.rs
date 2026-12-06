@@ -44,7 +44,7 @@ pub(crate) fn osc_editor(input: &Entity<InputState>) -> TextInput {
 }
 
 pub(crate) fn style_osc_modal(modal: Modal) -> Modal {
-    modal.width(px(620.)).gap(OSC_MODAL_GAP)
+    modal.centered().width(px(620.)).gap(OSC_MODAL_GAP)
 }
 
 pub(crate) fn osc_modal_description(text: impl Into<SharedString>, cx: &App) -> Div {
