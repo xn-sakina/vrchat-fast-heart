@@ -7,10 +7,21 @@
     "test": "node --test"
   },
   "dependencies": {
+    "@shikijs/core": "4.6.0",
+    "@shikijs/engine-oniguruma": "4.6.0",
+    "@shikijs/langs": "4.6.0",
+    "@shikijs/monaco": "4.6.0",
+    "@shikijs/themes": "4.6.0",
     "monaco-editor": "0.58.0",
-    "quickjs-wasi": "3.7.1"
+    "quickjs-wasi": "3.7.1",
+    "dompurify": "3.5.1"
   },
   "devDependencies": {
     "esbuild": "0.28.2"
+  },
+  "overrides": {
+    "monaco-editor": {
+      "dompurify": "3.5.1"
+    }
   }
 }

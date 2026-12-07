@@ -2,14 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installClipboard } from "./clipboard.js";
 
-function clipboardFixture(t, macOS) {
+function clipboardFixture(macOS) {
   const container = new EventTarget();
   const messages = [];
   const changes = [];
-  const previousWindow = globalThis.window;
-  globalThis.window = { ipc: { postMessage: (body) => messages.push(JSON.parse(body)) } };
-  t.after(() => { globalThis.window = previousWindow; });
-
   const selection = {
     startLineNumber: 1, startColumn: 1,
     isEmpty: () => false,
@@ -26,22 +22,31 @@ function clipboardFixture(t, macOS) {
     getSelections: () => [selection],
     trigger: (_source, command, args) => changes.push({ command, args }),
   };
-  const completeClipboard = installClipboard(container, view, model, macOS);
+  const completeClipboard = installClipboard(container, view, model, {
+    macOS, maxBytes: 30, queueSize: 2,
+    send: (operation) => messages.push(JSON.parse(JSON.stringify(operation))),
+  });
   return { container, messages, changes, completeClipboard };
 }
 
-test("macOS uses the physical shortcut when an IME reports non-Latin text", (t) => {
-  const { container, messages } = clipboardFixture(t, true);
+function markTrusted(event) {
+  return Object.defineProperty(event, "isTrusted", { value: true });
+}
+
+test("macOS uses the physical shortcut when an IME reports non-Latin text", () => {
+  const { container, messages } = clipboardFixture(true);
   const event = Object.assign(new Event("keydown", { cancelable: true }), {
     key: "中", code: "KeyC", metaKey: true,
   });
-  assert.equal(container.dispatchEvent(event), false);
+  assert.equal(container.dispatchEvent(event), true);
+  assert.deepEqual(messages, []);
+  assert.equal(container.dispatchEvent(markTrusted(event)), false);
   assert.deepEqual(messages, [{ type: "copy", text: "字🎧\n\"quoted\"" }]);
 });
 
-test("clipboard DOM events use host text and cut waits for a successful write", (t) => {
-  const { container, messages, changes, completeClipboard } = clipboardFixture(t, false);
-  const clipboardEvent = (type) => container.dispatchEvent(new Event(type, { cancelable: true }));
+test("clipboard DOM events use host text and cut waits for a successful write", () => {
+  const { container, messages, changes, completeClipboard } = clipboardFixture(false);
+  const clipboardEvent = (type) => container.dispatchEvent(markTrusted(new Event(type, { cancelable: true })));
   assert.equal(clipboardEvent("copy"), false);
   assert.equal(clipboardEvent("cut"), false);
   assert.equal(clipboardEvent("paste"), false);

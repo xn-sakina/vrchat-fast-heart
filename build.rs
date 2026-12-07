@@ -15,7 +15,7 @@ fn build_chatbox_editor() {
     for input in [
         "editor.js",
         "clipboard.js",
-        "github-theme.js",
+        "navigation-input.js",
         "build.mjs",
         "package.json",
         "package-lock.json",

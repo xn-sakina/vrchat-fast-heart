@@ -1,14 +1,16 @@
 const commands = { c: "copy", x: "cut", v: "paste" };
 const physicalCommands = { KeyC: "copy", KeyX: "cut", KeyV: "paste" };
 
-export function installClipboard(container, view, model, macOS) {
+export function installClipboard(container, view, model, { macOS, maxBytes, queueSize, send }) {
   let nextId = 0;
   const pendingEdits = new Map();
 
   function request(type, complete, text) {
+    if (pendingEdits.size >= queueSize) return;
     const id = ++nextId;
-    pendingEdits.set(id, complete);
-    window.ipc.postMessage(JSON.stringify({ type, id, text }));
+    const timer = setTimeout(() => pendingEdits.delete(id), 2000);
+    pendingEdits.set(id, { complete, timer });
+    send({ type, id, text });
   }
 
   function clipboard(command) {
@@ -64,17 +66,21 @@ export function installClipboard(container, view, model, macOS) {
       };
     }
 
-    if (text && command === "cut" && !readOnly) {
+    if (!text || text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes) {
+      return true;
+    }
+
+    if (command === "cut" && !readOnly) {
       request("cut", (written) => { if (written) cut(); }, text);
-    } else if (text) {
-      window.ipc.postMessage(JSON.stringify({ type: "copy", text }));
+    } else {
+      send({ type: "copy", text });
     }
     return true;
   }
 
   container.addEventListener("keydown", (event) => {
     const shortcut = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    if (!shortcut || event.altKey || event.isComposing) return;
+    if (!event.isTrusted || !shortcut || event.altKey || event.isComposing) return;
     const key = event.key.toLowerCase();
     const command = /^[a-z]$/.test(key) ? commands[key] : physicalCommands[event.code];
     if (!command || (event.shiftKey && command !== "paste") || !clipboard(command)) return;
@@ -84,16 +90,18 @@ export function installClipboard(container, view, model, macOS) {
 
   for (const command of ["copy", "cut", "paste"]) {
     container.addEventListener(command, (event) => {
-      if (!clipboard(command)) return;
+      if (!event.isTrusted || !clipboard(command)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, true);
   }
 
   return function completeClipboard(id, result) {
-    const complete = pendingEdits.get(id);
+    const pending = pendingEdits.get(id);
+    if (!pending) return;
     pendingEdits.delete(id);
-    complete?.(result);
+    clearTimeout(pending.timer);
+    pending.complete(result);
   };
 }
 

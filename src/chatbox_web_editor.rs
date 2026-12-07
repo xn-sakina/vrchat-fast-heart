@@ -1,4 +1,8 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
@@ -17,10 +21,17 @@ const TYPESCRIPT_WORKER: &[u8] = include_bytes!(concat!(
     "/chatbox-editor/typescript.worker.js"
 ));
 const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
-const WINDOWS_EDITOR_ORIGIN: &str = "http://chatbox-editor.localhost";
+#[cfg(target_os = "windows")]
+const IPC_ORIGIN: &str = "http://chatbox-editor.localhost";
+#[cfg(not(target_os = "windows"))]
+const IPC_ORIGIN: &str = EDITOR_ORIGIN;
+const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const MAX_IPC_BYTES: usize = MAX_CLIPBOARD_BYTES * 6 + 256;
+const CLIPBOARD_QUEUE_SIZE: usize = 8;
+const IPC_REQUESTS_PER_SECOND: u8 = 32;
 const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/editor.css">
 <style>
@@ -33,8 +44,6 @@ const HTML: &str = r#"<!doctype html>
 pub(crate) struct WebCodeEditor {
     pub(crate) view: Entity<WebView>,
     _clipboard_task: Task<()>,
-    #[cfg(target_os = "macos")]
-    _keyboard_monitor: Option<macos::KeyboardMonitor>,
 }
 
 impl WebCodeEditor {
@@ -47,12 +56,17 @@ impl WebCodeEditor {
         let (ready, receive) = mpsc::channel(1);
         let color = gpui::Rgba::from(cx.theme().background);
         let channel = |value: f32| (value * 255.).round() as u8;
-        let (clipboard, mut clipboard_requests) = mpsc::unbounded_channel();
+        let (clipboard, mut clipboard_requests) = mpsc::channel(CLIPBOARD_QUEUE_SIZE);
+        let ipc_token = uuid::Uuid::new_v4().to_string();
+        let ipc_budget = Cell::new((Instant::now(), 0));
         let encoded = serde_json::json!({
             "code": source,
             "dark": cx.theme().is_dark(),
             "enabled": enabled,
             "macOS": cfg!(target_os = "macos"),
+            "ipcToken": &ipc_token,
+            "maxClipboardBytes": MAX_CLIPBOARD_BYTES,
+            "clipboardQueueSize": CLIPBOARD_QUEUE_SIZE,
         })
         .to_string()
         .replace('<', "\\u003c");
@@ -89,6 +103,9 @@ impl WebCodeEditor {
                 };
                 Response::builder()
                     .header("Content-Type", mime)
+                    .header("Cache-Control", "no-store")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Referrer-Policy", "no-referrer")
                     .body(body)
                     .unwrap()
             })
@@ -101,13 +118,17 @@ impl WebCodeEditor {
             .with_navigation_handler(|url| is_editor_url(&url))
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_ipc_handler(move |request| {
-                if !is_editor_url(&request.uri().to_string()) {
+                if !is_editor_url(&request.uri().to_string()) || !admit_request(&ipc_budget) {
                     return;
                 }
-                if request.body() == "ready" {
-                    let _ = ready.try_send(());
-                } else if let Ok(request) = serde_json::from_str(request.body()) {
-                    let _ = clipboard.send(request);
+                match parse_editor_request(request.body(), &ipc_token) {
+                    Some(EditorRequest::Ready) => {
+                        let _ = ready.try_send(());
+                    }
+                    Some(EditorRequest::Clipboard { operation }) => {
+                        let _ = clipboard.try_send(operation);
+                    }
+                    _ => {}
                 }
             });
         #[cfg(target_os = "windows")]
@@ -116,17 +137,20 @@ impl WebCodeEditor {
             builder.with_browser_accelerator_keys(false)
         };
         let editor = builder.build_as_child(window)?;
-        #[cfg(target_os = "macos")]
-        let keyboard_monitor = macos::KeyboardMonitor::new(&editor);
         let view = cx.new(|cx| WebView::new(editor, window, cx));
         let weak_view = view.downgrade();
+        let window = window.window_handle();
         let clipboard_task = cx.spawn(async move |cx| {
             while let Some(request) = clipboard_requests.recv().await {
-                let Ok(true) = cx.update(|cx| {
+                let Ok(true) = window.update(cx, |_, window, cx| {
                     let Some(view) = weak_view.upgrade() else {
                         return false;
                     };
-                    handle_clipboard(request, view.read(cx), cx);
+                    let view = view.read(cx);
+                    let allowed = window.is_window_active()
+                        && view.visible()
+                        && editor_has_focus(view, window, cx);
+                    handle_clipboard(request, view, allowed, cx);
                     true
                 }) else {
                     break;
@@ -137,8 +161,6 @@ impl WebCodeEditor {
             Self {
                 view,
                 _clipboard_task: clipboard_task,
-                #[cfg(target_os = "macos")]
-                _keyboard_monitor: keyboard_monitor,
             },
             receive,
         ))
@@ -190,10 +212,21 @@ fn missing_asset() -> Response<Cow<'static, [u8]>> {
 }
 
 fn is_editor_url(url: &str) -> bool {
-    matches!(
-        url.trim_end_matches('/'),
-        EDITOR_ORIGIN | WINDOWS_EDITOR_ORIGIN
-    )
+    url.strip_suffix('/').unwrap_or(url) == IPC_ORIGIN
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorMessage {
+    token: String,
+    request: EditorRequest,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum EditorRequest {
+    Ready,
+    Clipboard { operation: ClipboardRequest },
 }
 
 #[derive(serde::Deserialize)]
@@ -204,28 +237,57 @@ enum ClipboardRequest {
     Paste { id: u32 },
 }
 
-fn handle_clipboard(request: ClipboardRequest, view: &WebView, cx: &App) {
-    // IPC is restricted to the editor document. The OSC script executes in its own VM.
+fn parse_editor_request(body: &str, token: &str) -> Option<EditorRequest> {
+    if body.len() > MAX_IPC_BYTES {
+        return None;
+    }
+    let message: EditorMessage = serde_json::from_str(body).ok()?;
+    if message.token != token {
+        return None;
+    }
+    match &message.request {
+        EditorRequest::Clipboard {
+            operation: ClipboardRequest::Copy { text } | ClipboardRequest::Cut { text, .. },
+        } if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES => None,
+        _ => Some(message.request),
+    }
+}
+
+fn admit_request(budget: &Cell<(Instant, u8)>) -> bool {
+    let (mut start, mut count) = budget.get();
+    if start.elapsed() >= Duration::from_secs(1) {
+        start = Instant::now();
+        count = 0;
+    }
+    if count >= IPC_REQUESTS_PER_SECOND {
+        return false;
+    }
+    budget.set((start, count + 1));
+    true
+}
+
+fn handle_clipboard(request: ClipboardRequest, view: &WebView, allowed: bool, cx: &App) {
     let (id, result) = match request {
         ClipboardRequest::Copy { text } => {
-            if view.visible() {
+            if allowed {
                 write_clipboard(&text, cx);
             }
             return;
         }
         ClipboardRequest::Cut { text, id } => {
-            let written = view.visible() && write_clipboard(&text, cx);
+            let written = allowed && write_clipboard(&text, cx);
             (id, serde_json::json!(written))
         }
         ClipboardRequest::Paste { id } => {
-            let text = if view.visible() {
-                read_clipboard(cx)
-            } else {
-                None
-            };
+            let text = allowed
+                .then(|| read_clipboard(cx))
+                .flatten()
+                .filter(|text| text.len() <= MAX_CLIPBOARD_BYTES);
             (id, serde_json::json!(text))
         }
     };
+    // The function and argument positions are fixed. Clipboard bytes only
+    // appear inside the JSON string produced by serde_json.
     let _ = view.evaluate_script(&format!(
         "window.chatboxEditor?.completeClipboard({id}, {result})"
     ));
@@ -261,100 +323,50 @@ fn read_clipboard(cx: &App) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
-    use std::ptr::NonNull;
-
-    use block2::RcBlock;
-    use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSView};
-    use objc2_foundation::ns_string;
-    use objc2_web_kit::WKWebView;
+fn editor_has_focus(view: &WebView, _: &Window, _: &App) -> bool {
+    use objc2_app_kit::NSView;
     use wry::WebViewExtMacOS as _;
 
-    fn has_keyboard_focus(view: &WKWebView) -> bool {
-        let content: &NSView = view;
-        !view.isHiddenOrHasHiddenAncestor()
-            && view
-                .window()
-                .and_then(|window| window.firstResponder())
-                .and_then(|responder| responder.downcast::<NSView>().ok())
-                .is_some_and(|responder| &*responder == content || responder.isDescendantOf(view))
+    let view = view.webview();
+    let content: &NSView = &view;
+    !view.isHiddenOrHasHiddenAncestor()
+        && view
+            .window()
+            .and_then(|window| window.firstResponder())
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .is_some_and(|responder| &*responder == content || responder.isDescendantOf(content))
+}
+
+#[cfg(target_os = "windows")]
+fn editor_has_focus(view: &WebView, _: &Window, _: &App) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetGUIThreadInfo, IsChild, GUITHREADINFO},
+    };
+    use wry::WebViewExtWindows as _;
+
+    let mut parent = Default::default();
+    if unsafe { view.controller().ParentWindow(&mut parent) }.is_err() {
+        return false;
     }
-
-    fn normalize_arrow(event: &NSEvent, window_number: isize) -> Option<Retained<NSEvent>> {
-        let character = match event.keyCode() {
-            123 => ns_string!("\u{f702}"),
-            124 => ns_string!("\u{f703}"),
-            125 => ns_string!("\u{f701}"),
-            126 => ns_string!("\u{f700}"),
-            _ => return None,
-        };
-        let navigation = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
-        let modifiers = event.modifierFlags();
-        if modifiers.contains(navigation)
-            && event.characters().as_deref() == Some(character)
-            && event.charactersIgnoringModifiers().as_deref() == Some(character)
-        {
-            return None;
-        }
-
-        // Hand AppKit a single navigation event at its original dispatch point.
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            event.r#type(),
-            event.locationInWindow(),
-            modifiers | navigation,
-            event.timestamp(),
-            window_number,
-            None,
-            character,
-            character,
-            event.isARepeat(),
-            event.keyCode(),
-        )
+    let parent = HWND(parent.0);
+    // The focused child can belong to WebView2's foreground GUI thread.
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() {
+        return false;
     }
+    let focus = gui.hwndFocus;
+    !parent.0.is_null()
+        && !focus.0.is_null()
+        && (parent == focus || unsafe { IsChild(parent, focus) }.as_bool())
+}
 
-    pub(super) struct KeyboardMonitor(Retained<AnyObject>);
-
-    impl KeyboardMonitor {
-        pub(super) fn new(editor: &wry::WebView) -> Option<Self> {
-            let view = editor.webview();
-            let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
-                // AppKit keeps this event alive until the monitor returns.
-                let key = unsafe { event.as_ref() };
-                if !matches!(key.keyCode(), 123..=126) || !has_keyboard_focus(&view) {
-                    return event.as_ptr();
-                }
-                let Some(mtm) = MainThreadMarker::new() else {
-                    return event.as_ptr();
-                };
-                let app = NSApplication::sharedApplication(mtm);
-                let Some(window) = key
-                    .window(mtm)
-                    .or_else(|| app.keyWindow())
-                    .filter(|window| view.window().as_deref() == Some(window))
-                else {
-                    return event.as_ptr();
-                };
-                normalize_arrow(key, window.windowNumber())
-                    .map_or(event.as_ptr(), Retained::autorelease_ptr)
-            });
-            // AppKit owns dispatch, including for a replacement event.
-            unsafe {
-                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                    NSEventMask::KeyDown | NSEventMask::KeyUp,
-                    &handler,
-                )
-            }
-            .map(Self)
-        }
-    }
-
-    impl Drop for KeyboardMonitor {
-        fn drop(&mut self) {
-            // This token came from AppKit's local monitor registration.
-            unsafe { NSEvent::removeMonitor(&self.0) };
-        }
-    }
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn editor_has_focus(view: &WebView, window: &Window, cx: &App) -> bool {
+    view.focus_handle(cx).is_focused(window)
 }
 
 #[cfg(test)]
@@ -362,19 +374,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clipboard_ipc_accepts_only_its_document_and_request_schema() {
-        assert!(is_editor_url("chatbox-editor://localhost/"));
-        assert!(is_editor_url("http://chatbox-editor.localhost/"));
+    fn clipboard_messages_require_their_document_token_and_schema() {
+        let root = format!("{IPC_ORIGIN}/");
+        assert!(is_editor_url(&root));
         assert!(!is_editor_url("https://example.com/"));
-        assert!(!is_editor_url("chatbox-editor://localhost/editor.js"));
+        assert!(!is_editor_url(&format!("{root}editor.js")));
+        assert!(!is_editor_url(&format!("{root}?ignored=1")));
+
+        let paste = r#"{"token":"test","request":{"type":"clipboard","operation":{"type":"paste","id":1}}}"#;
         assert!(matches!(
-            serde_json::from_str(r#"{"type":"paste","id":1}"#),
-            Ok(ClipboardRequest::Paste { id: 1 })
+            parse_editor_request(paste, "test"),
+            Some(EditorRequest::Clipboard {
+                operation: ClipboardRequest::Paste { id: 1 }
+            })
         ));
-        assert!(serde_json::from_str::<ClipboardRequest>(
-            r#"{"type":"paste","id":1,"extra":true}"#
+        assert!(parse_editor_request(paste, "another-editor").is_none());
+        assert!(parse_editor_request(
+            &paste.replace(r#""id":1"#, r#""id":1,"extra":true"#),
+            "test"
         )
-        .is_err());
-        assert!(serde_json::from_str::<ClipboardRequest>(r#"{"type":"unknown"}"#).is_err());
+        .is_none());
+        assert!(
+            parse_editor_request(&paste.replace(r#""paste""#, r#""unknown""#), "test").is_none()
+        );
+    }
+
+    #[test]
+    fn clipboard_limits_decoded_text_and_rejects_requests_over_budget() {
+        let message = serde_json::json!({
+            "token": "test",
+            "request": { "type": "clipboard", "operation": {
+                "type": "copy", "text": "x".repeat(MAX_CLIPBOARD_BYTES + 1)
+            }}
+        });
+        assert!(parse_editor_request(&message.to_string(), "test").is_none());
+        assert!(parse_editor_request(&" ".repeat(MAX_IPC_BYTES + 1), "test").is_none());
+
+        let budget = Cell::new((Instant::now(), IPC_REQUESTS_PER_SECOND));
+        assert!(!admit_request(&budget));
+        budget.set((
+            Instant::now() - Duration::from_secs(2),
+            IPC_REQUESTS_PER_SECOND,
+        ));
+        assert!(admit_request(&budget));
     }
 }

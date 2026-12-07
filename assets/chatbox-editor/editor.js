@@ -1,10 +1,21 @@
-import { editor, languages, MarkerSeverity, Range, Uri } from "monaco-editor";
+import * as monaco from "monaco-editor";
+import { createHighlighterCore } from "@shikijs/core";
+import { createOnigurumaEngine } from "@shikijs/engine-oniguruma";
+import oniguruma from "@shikijs/engine-oniguruma/wasm-inlined";
+import javascript from "@shikijs/langs/javascript";
+import githubDarkDimmed from "@shikijs/themes/github-dark-dimmed";
+import githubLight from "@shikijs/themes/github-light";
+import { shikiToMonaco } from "@shikijs/monaco";
 import { getJavaScriptWorker, javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
-import { language } from "monaco-editor/languages/definitions/javascript/javascript.js";
 import { installClipboard } from "./clipboard.js";
-import { defineGitHubThemes } from "./github-theme.js";
+import { installNavigationInput } from "./navigation-input.js";
 
-const { code, dark, enabled, macOS } = JSON.parse(document.querySelector("#settings").textContent);
+const { editor, MarkerSeverity, Range, Uri } = monaco;
+const { code, dark, enabled, macOS, ipcToken, maxClipboardBytes, clipboardQueueSize } =
+  JSON.parse(document.querySelector("#settings").textContent);
+function sendToEditorHost(request) {
+  window.ipc?.postMessage(JSON.stringify({ token: ipcToken, request }));
+}
 const container = document.querySelector("#editor");
 const liveDiagnostics = "chatbox-live-javascript";
 const saveDiagnostics = "chatbox-save-syntax";
@@ -27,37 +38,13 @@ javascriptDefaults.setCompilerOptions({
   ...javascriptDefaults.getCompilerOptions(),
   checkJs: true,
 });
-languages.setMonarchTokensProvider("javascript", {
-  ...language,
-  tokenizer: {
-    ...language.tokenizer,
-    jsdoc: [
-      [/\*\//, "comment.doc", "@pop"],
-      [/(@[\w-]+)([ \t]+)(\{)/, [
-        "keyword.doc", "comment.doc", { token: "delimiter.doc", next: "@jsdocType" },
-      ]],
-      [/@[\w-]+/, "keyword.doc"],
-      [/[^@*/]+|./, "comment.doc"],
-    ],
-    jsdocType: [
-      [/\*\//, "comment.doc", "@popall"],
-      [/\{/, "delimiter.doc", "@push"],
-      [/\}/, "delimiter.doc", "@pop"],
-      [/[\w$]+/, "type.identifier.doc"],
-      [/[|&<>\[\]?!,:.=*()]/, "delimiter.doc"],
-      [/./, "comment.doc"],
-    ],
-  },
-});
-defineGitHubThemes();
-
 const model = editor.createModel(code, "javascript", Uri.file("/chatbox.js"));
 // Reserve a digit of space before the widest line number at every file size.
 const lineNumberWidth = () => String(model.getLineCount()).length + 1;
 let lineNumbersMinChars = lineNumberWidth();
 const view = editor.create(container, {
   model,
-  theme: dark ? "github-dark-dimmed" : "github-light",
+  theme: dark ? "vs-dark" : "vs",
   automaticLayout: true,
   readOnly: !enabled,
   renderValidationDecorations: "on",
@@ -75,7 +62,22 @@ const view = editor.create(container, {
   find: { globalFindClipboard: false },
 });
 
-const completeClipboard = installClipboard(container, view, model, macOS);
+const completeClipboard = installClipboard(container, view, model, {
+  macOS,
+  maxBytes: maxClipboardBytes,
+  queueSize: clipboardQueueSize,
+  send: (operation) => sendToEditorHost({ type: "clipboard", operation }),
+});
+installNavigationInput(container, view);
+
+createHighlighterCore({
+  engine: createOnigurumaEngine(oniguruma),
+  langs: [javascript],
+  themes: [githubLight, githubDarkDimmed],
+}).then((highlighter) => {
+  shikiToMonaco(highlighter, monaco, { tokenizeTimeLimit: 20 });
+  editor.setTheme(dark ? "github-dark-dimmed" : "github-light");
+}).catch((error) => console.error("Could not load TextMate highlighting", error));
 
 let diagnosticTimer;
 function scheduleDiagnostics() {
@@ -166,4 +168,4 @@ window.chatboxEditor = {
 };
 
 scheduleDiagnostics();
-window.ipc?.postMessage("ready");
+sendToEditorHost({ type: "ready" });
