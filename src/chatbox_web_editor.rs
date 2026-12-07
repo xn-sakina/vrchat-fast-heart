@@ -1,25 +1,32 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    io::Read as _,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use flate2::bufread::GzDecoder;
 use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
 use tokio::sync::{mpsc, watch};
-use wry::{http::Response, WebViewBuilder};
+use wry::{
+    http::{Response, StatusCode},
+    WebViewBuilder,
+};
 
 use crate::{chatbox::MAX_CODE_BYTES, chatbox_script::SyntaxDiagnostic};
 
-const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.js"));
-const STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.css"));
-const EDITOR_WORKER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.worker.js"));
+const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.js.gz"));
+const STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.css.gz"));
+const EDITOR_WORKER: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/chatbox-editor/editor.worker.js.gz"
+));
 const TYPESCRIPT_WORKER: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/chatbox-editor/typescript.worker.js"
+    "/chatbox-editor/typescript.worker.js.gz"
 ));
 const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 #[cfg(target_os = "windows")]
@@ -99,25 +106,9 @@ impl WebCodeEditor {
                             | (Some("http"), Some("chatbox-editor.localhost"))
                     )
                 {
-                    return missing_asset();
+                    return asset_error(StatusCode::NOT_FOUND);
                 }
-                let (mime, body) = match uri.path() {
-                    "/" => ("text/html; charset=utf-8", Cow::Owned(html.clone())),
-                    "/editor.css" => ("text/css", Cow::Borrowed(STYLE)),
-                    "/editor.js" => ("text/javascript", Cow::Borrowed(BUNDLE)),
-                    "/editor.worker.js" => ("text/javascript", Cow::Borrowed(EDITOR_WORKER)),
-                    "/typescript.worker.js" => {
-                        ("text/javascript", Cow::Borrowed(TYPESCRIPT_WORKER))
-                    }
-                    _ => return missing_asset(),
-                };
-                Response::builder()
-                    .header("Content-Type", mime)
-                    .header("Cache-Control", "no-store")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header("Referrer-Policy", "no-referrer")
-                    .body(body)
-                    .unwrap()
+                editor_response(uri.path(), &html)
             })
             .with_devtools(false)
             .with_visible(false)
@@ -289,9 +280,37 @@ impl Drop for WebEditorSession {
     }
 }
 
-fn missing_asset() -> Response<Cow<'static, [u8]>> {
+fn editor_response(path: &str, html: &[u8]) -> Response<Cow<'static, [u8]>> {
+    let (mime, body) = match path {
+        "/" => ("text/html; charset=utf-8", html.to_vec()),
+        _ => {
+            let (mime, compressed) = match path {
+                "/editor.css" => ("text/css", STYLE),
+                "/editor.js" => ("text/javascript", BUNDLE),
+                "/editor.worker.js" => ("text/javascript", EDITOR_WORKER),
+                "/typescript.worker.js" => ("text/javascript", TYPESCRIPT_WORKER),
+                _ => return asset_error(StatusCode::NOT_FOUND),
+            };
+            let mut body = Vec::new();
+            if let Err(error) = GzDecoder::new(compressed).read_to_end(&mut body) {
+                tracing::error!(%path, %error, "Could not decompress chatbox editor asset");
+                return asset_error(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            (mime, body)
+        }
+    };
     Response::builder()
-        .status(404)
+        .header("Content-Type", mime)
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .body(Cow::Owned(body))
+        .unwrap()
+}
+
+fn asset_error(status: StatusCode) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
         .body(Cow::Borrowed(&[] as &[u8]))
         .unwrap()
 }
@@ -467,6 +486,26 @@ fn editor_has_focus(view: &WebView, window: &Window, cx: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_editor_serves_decompressed_styles_scripts_and_workers() {
+        for (path, mime, expected) in [
+            ("/editor.css", "text/css", ".monaco-editor"),
+            ("/editor.js", "text/javascript", "chatboxEditor"),
+            ("/editor.worker.js", "text/javascript", "computeDiff"),
+            (
+                "/typescript.worker.js",
+                "text/javascript",
+                "getSyntacticDiagnostics",
+            ),
+        ] {
+            let response = editor_response(path, &[]);
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()["Content-Type"], mime, "{path}");
+            let body = std::str::from_utf8(response.body()).unwrap();
+            assert!(body.contains(expected), "{path}");
+        }
+    }
 
     #[test]
     fn clipboard_messages_require_their_document_token_and_schema() {
