@@ -138,7 +138,7 @@ pub enum AppEvent {
     },
     OscBatchSendFailed(String),
     ChatboxCodeFailed {
-        program: Weak<ChatboxProgram>,
+        script: Weak<Script>,
         error: String,
     },
     Log(LogLevel, String),
@@ -275,6 +275,7 @@ pub struct FastHeartApp {
     heart_rate_tx: watch::Sender<Option<HeartRateSnapshot>>,
     osc_debug_tx: watch::Sender<bool>,
     chatbox_tx: watch::Sender<Option<Arc<ChatboxProgram>>>,
+    chatbox_script: Arc<Script>,
     report_cancel: Option<CancellationToken>,
     http_receiver_cancel: Option<CancellationToken>,
     http_receiver_generation: u64,
@@ -292,7 +293,6 @@ pub struct FastHeartApp {
     pub(crate) next_chatbox_input: Option<Entity<InputState>>,
     pub(crate) chatbox_web_editor: Option<Rc<WebCodeEditor>>,
     pub(crate) chatbox_validation_slot: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) chatbox_error: Option<gpui::SharedString>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
@@ -335,11 +335,12 @@ impl FastHeartApp {
         let mut state = AppState::new(settings.clone());
         let (heart_rate_tx, _heart_rate_rx) = watch::channel(None);
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
-        let chatbox_template = ChatboxProgram::from_settings(&settings.chatbox);
-        if let Some(program) = &chatbox_template {
+        let chatbox_script = Arc::new(settings.chatbox.script());
+        let chatbox_program = ChatboxProgram::from_settings(&settings.chatbox, &chatbox_script);
+        if let Some(program) = &chatbox_program {
             program.prepare(&runtime);
         }
-        let (chatbox_tx, _) = watch::channel(chatbox_template);
+        let (chatbox_tx, _) = watch::channel(chatbox_program);
         let shutdown = CancellationToken::new();
 
         let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel(32);
@@ -472,6 +473,7 @@ impl FastHeartApp {
             heart_rate_tx,
             osc_debug_tx,
             chatbox_tx,
+            chatbox_script,
             report_cancel: None,
             http_receiver_cancel,
             http_receiver_generation: u64::from(settings.http_receiver_enabled),
@@ -492,7 +494,6 @@ impl FastHeartApp {
             next_chatbox_input,
             chatbox_web_editor: None,
             chatbox_validation_slot: Arc::default(),
-            chatbox_error: None,
             batch_osc_feedback: None,
             batch_osc_sending: false,
             main_scroll_handle: ScrollHandle::new(),
@@ -823,16 +824,13 @@ impl FastHeartApp {
                 self.batch_osc_feedback = Some(BatchOscFeedback::Error(message.clone()));
                 self.push_log(LogLevel::Error, message);
             }
-            AppEvent::ChatboxCodeFailed { program, error } => {
-                let is_current = self
-                    .chatbox_tx
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|current| Weak::ptr_eq(&program, &Arc::downgrade(current)));
-                if is_current
-                    && self.chatbox_error.as_ref().map(|current| current.as_ref())
-                        != Some(error.as_str())
-                {
+            AppEvent::ChatboxCodeFailed { script, error } => {
+                if Weak::ptr_eq(&script, &Arc::downgrade(&self.chatbox_script)) {
+                    self.state
+                        .settings
+                        .chatbox
+                        .remember_script_failure(Some(&error));
+                    self.persist_live_settings();
                     self.push_log(
                         LogLevel::Warn,
                         i18n::tf(
@@ -841,7 +839,6 @@ impl FastHeartApp {
                             &[("error", error.lines().next().unwrap_or_default().to_owned())],
                         ),
                     );
-                    self.chatbox_error = Some(error.into());
                 }
             }
             AppEvent::Log(level, message) => {
@@ -982,15 +979,25 @@ impl FastHeartApp {
         self.report_handle = Some(handle);
     }
 
-    pub(crate) fn save_chatbox(&mut self, settings: ChatboxSettings, compiled: Option<Script>) {
-        self.chatbox_error = None;
-        let program = compiled
-            .filter(|_| settings.enabled && settings.code_mode)
-            .map(|compiled| Arc::new(ChatboxProgram::Code(Arc::new(compiled))))
-            .or_else(|| ChatboxProgram::from_settings(&settings));
+    pub(crate) fn save_chatbox(&mut self, mut settings: ChatboxSettings, compiled: Option<Script>) {
+        if settings.code != self.state.settings.chatbox.code {
+            let compiled = compiled.filter(|_| settings.enabled && settings.code_mode);
+            self.chatbox_script = Arc::new(compiled.unwrap_or_else(|| Script::new(&settings.code)));
+        }
+        settings.remember_script_failure(self.chatbox_script.failure());
+        let program = ChatboxProgram::from_settings(&settings, &self.chatbox_script);
         self.chatbox_tx.send_replace(program);
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
+    }
+
+    pub(crate) fn chatbox_error(&self) -> Option<&str> {
+        let settings = &self.state.settings.chatbox;
+        if settings.enabled && settings.code_mode {
+            self.chatbox_script.failure()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn send_osc_parameter_batch(&mut self, parameters: Vec<osc::OscParameter>) {

@@ -275,7 +275,7 @@ impl FastHeartApp {
 
     pub(crate) fn render_chatbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.state.settings.chatbox.enabled;
-        let has_error = self.chatbox_error.is_some();
+        let has_error = self.chatbox_error().is_some();
         let hint = if has_error {
             keys::CHATBOX_CODE_RUNTIME_HINT
         } else if enabled {
@@ -335,7 +335,10 @@ impl FastHeartApp {
             let current = draft.read(cx);
             let enabled = current.settings.enabled;
             let code_mode = current.settings.code_mode;
-            let runtime_error = app.read(cx).chatbox_error.clone();
+            let runtime_error = app
+                .read(cx)
+                .chatbox_error()
+                .map(|error| gpui::SharedString::from(error.to_owned()));
             let web_view = current
                 .code_editor
                 .ready()
@@ -471,7 +474,14 @@ impl FastHeartApp {
                         // Together with the modal's footer gap, this mirrors the description spacing.
                         .pb_3()
                         .child(osc_modal_description(
-                            i18n::t(language, keys::CHATBOX_DESCRIPTION),
+                            i18n::t(
+                                language,
+                                if code_mode {
+                                    keys::CHATBOX_CODE_DESCRIPTION
+                                } else {
+                                    keys::CHATBOX_DESCRIPTION
+                                },
+                            ),
                             cx,
                         ))
                         .child(
@@ -572,7 +582,7 @@ impl FastHeartApp {
                                             ))
                                         }),
                                 )
-                                .when_some(runtime_error, |field, error| {
+                                .when_some(runtime_error.filter(|_| code_mode), |field, error| {
                                     field.child(
                                         v_flex()
                                             .gap_1()

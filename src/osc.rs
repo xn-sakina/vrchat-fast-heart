@@ -19,7 +19,6 @@ use crate::log_buffer::LogLevel;
 
 const MAX_NETWORK_FAILURES: u8 = 10;
 const EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
-const CHATBOX_INPUT: &str = "/chatbox/input";
 
 #[derive(Debug)]
 pub struct OscParameter {
@@ -135,7 +134,7 @@ pub async fn run_reporter(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
-    chatbox_template: watch::Receiver<Option<Arc<ChatboxProgram>>>,
+    chatbox_program: watch::Receiver<Option<Arc<ChatboxProgram>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
@@ -143,7 +142,7 @@ pub async fn run_reporter(
         settings,
         latest_heart_rate,
         osc_debug_mode,
-        chatbox_template,
+        chatbox_program,
         events.clone(),
         cancel,
     )
@@ -167,7 +166,7 @@ async fn run_reporter_inner(
     settings: Settings,
     latest_heart_rate: watch::Receiver<Option<HeartRateSnapshot>>,
     osc_debug_mode: watch::Receiver<bool>,
-    chatbox_template: watch::Receiver<Option<Arc<ChatboxProgram>>>,
+    chatbox_program: watch::Receiver<Option<Arc<ChatboxProgram>>>,
     events: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -298,7 +297,7 @@ async fn run_reporter_inner(
                 let Some(bpm) = NonZeroU16::new(snapshot.bpm) else {
                     continue;
                 };
-                let Some(template) = chatbox_template.borrow().clone() else {
+                let Some(program) = chatbox_program.borrow().clone() else {
                     continue;
                 };
                 // The device may have disconnected or returned zero while the
@@ -313,17 +312,14 @@ async fn run_reporter_inner(
                 if cancel.is_cancelled() {
                     continue;
                 }
-                // Wait for the bounded blocking render before stopping the reporter.
-                let result = template.render(bpm, snapshot).await;
-                if cancel.is_cancelled() {
-                    continue;
-                }
-                let message = match result {
-                    Ok(message) => message,
+                // Wait for the bounded script run before stopping the reporter.
+                let result = program.messages(bpm, snapshot, &settings.osc_path).await;
+                let messages = match result {
+                    Ok(messages) => messages,
                     Err(error) => {
-                        if matches!(template.as_ref(), ChatboxProgram::Code(_)) {
+                        if let ChatboxProgram::Code(script) = program.as_ref() {
                             send_event(&events, AppEvent::ChatboxCodeFailed {
-                                program: Arc::downgrade(&template),
+                                script: Arc::downgrade(script),
                                 error: format!("{error:#}"),
                             }).await;
                         } else {
@@ -339,45 +335,41 @@ async fn run_reporter_inner(
                         continue;
                     }
                 };
-                if *osc_debug_mode.borrow()
-                    || !latest_heart_rate.borrow().as_ref().is_some_and(|latest| latest.bpm != 0 && latest.is_fresh())
-                    || !chatbox_template.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &template))
-                {
-                    continue;
-                }
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => continue,
-                    result = send_chatbox(&socket, target_addr, message) => result,
-                };
-                if let Err(error) = result {
-                    let _ = events.try_send(AppEvent::Log(
-                        LogLevel::Warn,
-                        i18n::tf(
-                            settings.language,
-                            i18n::keys::CHATBOX_SEND_FAILED,
-                            &[("error", error.to_string())],
-                        ),
-                    ));
+                for message in messages {
+                    if *osc_debug_mode.borrow()
+                        || !latest_heart_rate.borrow().as_ref().is_some_and(|latest| latest.bpm != 0 && latest.is_fresh())
+                        || !chatbox_program.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &program))
+                    {
+                        break;
+                    }
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = send_message(&socket, target_addr, message) => result,
+                    };
+                    if let Err(error) = result {
+                        let _ = events.try_send(AppEvent::Log(
+                            LogLevel::Warn,
+                            i18n::tf(
+                                settings.language,
+                                i18n::keys::CHATBOX_SEND_FAILED,
+                                &[("error", error.to_string())],
+                            ),
+                        ));
+                        break;
+                    }
                 }
             }
         }
     }
 }
 
-async fn send_chatbox(
+async fn send_message(
     socket: &UdpSocket,
     target: SocketAddr,
-    message: String,
+    message: OscMessage,
 ) -> anyhow::Result<()> {
-    let packet = OscPacket::Message(OscMessage {
-        addr: CHATBOX_INPUT.into(),
-        args: vec![
-            OscType::String(message),
-            OscType::Bool(true),
-            OscType::Bool(false),
-        ],
-    });
+    let packet = OscPacket::Message(message);
     socket.send_to(&encoder::encode(&packet)?, target).await?;
     Ok(())
 }
@@ -422,7 +414,13 @@ async fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chatbox::{ChatboxSettings, CHATBOX_INPUT};
+    use crate::chatbox_script::Script;
     use crate::i18n::Language;
+
+    fn program_from_settings(settings: ChatboxSettings) -> Arc<ChatboxProgram> {
+        ChatboxProgram::from_settings(&settings, &Arc::new(Script::new(&settings.code))).unwrap()
+    }
 
     #[tokio::test]
     async fn chat_tracks_reporting_and_skips_missing_or_zero_readings() {
@@ -436,12 +434,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let (heart_rate, snapshot) = watch::channel(Some(HeartRateSnapshot::new(0)));
         let (_debug, debug_mode) = watch::channel(false);
-        let template = ChatboxProgram::from_settings(&crate::chatbox::ChatboxSettings {
+        let template = program_from_settings(ChatboxSettings {
             enabled: true,
             template: "♡ {{bpm}} {{bpn}}".into(),
             ..Default::default()
-        })
-        .unwrap();
+        });
         let (chatbox, current_template) = watch::channel(Some(template));
         let (events, _event_rx) = mpsc::channel(32);
         let reporter = tokio::spawn(run_reporter(
@@ -477,13 +474,11 @@ mod tests {
         assert_eq!(receive_message(&receiver).await.addr, avatar_path);
         assert_no_packet(&receiver, Duration::from_millis(100)).await;
 
-        chatbox.send_replace(ChatboxProgram::from_settings(
-            &crate::chatbox::ChatboxSettings {
-                enabled: true,
-                code_mode: true,
-                ..Default::default()
-            },
-        ));
+        chatbox.send_replace(Some(program_from_settings(ChatboxSettings {
+            enabled: true,
+            code_mode: true,
+            ..Default::default()
+        })));
         heart_rate.send_replace(None);
         assert_no_packet(&receiver, Duration::from_millis(1100)).await;
 
@@ -500,11 +495,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // A tick could have completed while the receiver was waking up.
+        let mut queued = [0; 1024];
+        while receiver.try_recv(&mut queued).is_ok() {}
         assert_no_packet(&receiver, Duration::from_millis(1100)).await;
     }
 
     #[tokio::test]
-    async fn bad_scripts_skip_chat_only_and_valid_long_chat_is_truncated() {
+    async fn script_errors_discard_the_batch_and_pause_until_replaced() {
         let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let settings = Settings {
             osc_port: receiver.local_addr().unwrap().port(),
@@ -515,15 +513,24 @@ mod tests {
         let (heart_rate, snapshot) = watch::channel(Some(HeartRateSnapshot::new(81)));
         let (_debug, debug) = watch::channel(false);
         let program = |code: &str| {
-            ChatboxProgram::from_settings(&crate::chatbox::ChatboxSettings {
+            program_from_settings(ChatboxSettings {
                 enabled: true,
                 code_mode: true,
                 code: code.to_owned(),
                 ..Default::default()
             })
-            .unwrap()
         };
-        let thrown = program("function render() { throw new Error('chat failed'); }");
+        let thrown = program(
+            r#"
+            function main(ctx) {
+                ctx.send_osc({ path: "/queued", params: [1] });
+                throw new Error('script failed');
+            }
+        "#,
+        );
+        let ChatboxProgram::Code(thrown_script) = thrown.as_ref() else {
+            panic!("expected script");
+        };
         let (chatbox, active) = watch::channel(Some(Arc::clone(&thrown)));
         let (events, mut event_rx) = mpsc::channel(32);
         let cancel = CancellationToken::new();
@@ -540,29 +547,56 @@ mod tests {
         assert_eq!(report.addr, avatar_path);
         assert_eq!(report.args, [OscType::Int(81)]);
         let (failed, error) = next_chatbox_error(&mut event_rx).await;
-        assert!(std::sync::Weak::ptr_eq(&failed, &Arc::downgrade(&thrown)));
-        assert!(error.contains("Error: chat failed") && error.contains("at render"));
-        assert_no_packet(&receiver, Duration::from_millis(50)).await;
+        assert!(std::sync::Weak::ptr_eq(
+            &failed,
+            &Arc::downgrade(thrown_script)
+        ));
+        assert!(error.contains("Error: script failed") && error.contains("at main"));
 
-        chatbox.send_replace(Some(program("function render() { return 12; }")));
+        // A new reporter subscription or save can still point at the same script.
+        chatbox.send_replace(Some(Arc::new(ChatboxProgram::Code(Arc::clone(
+            thrown_script,
+        )))));
         heart_rate.send_replace(Some(HeartRateSnapshot::new(82)));
-        let report = receive_message(&receiver).await;
-        assert_eq!(report.addr, avatar_path);
-        assert_eq!(report.args, [OscType::Int(82)]);
-        let (_, error) = next_chatbox_error(&mut event_rx).await;
-        assert!(error.contains("must return a string"));
-        assert_no_packet(&receiver, Duration::from_millis(50)).await;
+        receive_bpm(&receiver, &avatar_path, 82).await;
 
         chatbox.send_replace(Some(program(
-            "function render() { return '💓'.repeat(80); }",
+            r#"
+            function main(ctx) {
+                ctx.send_osc({ path: "/queued", params: [] });
+                ctx.send_osc({ path: "invalid", params: [] });
+            }
+        "#,
         )));
         heart_rate.send_replace(Some(HeartRateSnapshot::new(83)));
-        assert_eq!(receive_message(&receiver).await.addr, avatar_path);
+        receive_bpm(&receiver, &avatar_path, 83).await;
+        let (_, error) = next_chatbox_error(&mut event_rx).await;
+        assert!(error.contains("Invalid OSC message 2") && error.contains("must start with /"));
+
+        chatbox.send_replace(Some(program(r#"
+            function main(ctx) {
+                ctx.send_osc({ path: "/chatbox/input", params: ['💓'.repeat(80), true, false] });
+                ctx.send_osc({ path: "/avatar/parameters/Custom", params: [ctx.bpm, 0.75, "ok", false] });
+            }
+        "#)));
+        heart_rate.send_replace(Some(HeartRateSnapshot::new(84)));
+        receive_bpm(&receiver, &avatar_path, 84).await;
         let chat = receive_message(&receiver).await;
         assert_eq!(chat.addr, CHATBOX_INPUT);
         assert_eq!(
             chat.args[0],
             OscType::String("💓".repeat(crate::chatbox::MAX_LENGTH / 2))
+        );
+        let custom = receive_message(&receiver).await;
+        assert_eq!(custom.addr, "/avatar/parameters/Custom");
+        assert_eq!(
+            custom.args,
+            [
+                OscType::Int(84),
+                OscType::Float(0.75),
+                OscType::String("ok".into()),
+                OscType::Bool(false)
+            ]
         );
         cancel.cancel();
         timeout(Duration::from_secs(1), reporter)
@@ -573,12 +607,12 @@ mod tests {
 
     async fn next_chatbox_error(
         events: &mut mpsc::Receiver<AppEvent>,
-    ) -> (std::sync::Weak<ChatboxProgram>, String) {
+    ) -> (std::sync::Weak<Script>, String) {
         timeout(Duration::from_secs(2), async {
             loop {
-                if let AppEvent::ChatboxCodeFailed { program, error } = events.recv().await.unwrap()
+                if let AppEvent::ChatboxCodeFailed { script, error } = events.recv().await.unwrap()
                 {
-                    break (program, error);
+                    break (script, error);
                 }
             }
         })
@@ -597,6 +631,20 @@ mod tests {
             panic!("expected an OSC message");
         };
         message
+    }
+
+    async fn receive_bpm(receiver: &UdpSocket, path: &str, bpm: i32) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let message = receive_message(receiver).await;
+                assert_eq!(message.addr, path, "unexpected script message: {message:?}");
+                if message.args == [OscType::Int(bpm)] {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn assert_no_packet(receiver: &UdpSocket, duration: Duration) {

@@ -5,6 +5,7 @@ use std::{
 };
 
 use handlebars::{template::TemplateElement, Handlebars, RenderError, Template};
+use rosc::{OscMessage, OscType};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
@@ -13,6 +14,7 @@ use crate::{chatbox_script::Script, heart_rate::HeartRateSnapshot};
 
 pub const MAX_LENGTH: usize = 144;
 pub(crate) const MAX_CODE_BYTES: usize = 32 * 1024;
+pub(crate) const CHATBOX_INPUT: &str = "/chatbox/input";
 const DEFAULT_TEMPLATE: &str = "♡ {{bpm}}";
 const TEMPLATE_NAME: &str = "chatbox";
 const BPM_VARIABLE: &str = "bpm";
@@ -32,6 +34,14 @@ pub struct ChatboxSettings {
     pub code_mode: bool,
     #[serde(default = "default_code")]
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_code: Option<PausedCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PausedCode {
+    source: String,
+    error: String,
 }
 
 impl Default for ChatboxSettings {
@@ -41,7 +51,27 @@ impl Default for ChatboxSettings {
             template: DEFAULT_TEMPLATE.into(),
             code_mode: false,
             code: default_code(),
+            paused_code: None,
         }
+    }
+}
+
+impl ChatboxSettings {
+    pub(crate) fn script(&self) -> Script {
+        let script = Script::new(&self.code);
+        if let Some(paused) = &self.paused_code {
+            if paused.source == self.code {
+                script.pause(paused.error.clone());
+            }
+        }
+        script
+    }
+
+    pub(crate) fn remember_script_failure(&mut self, error: Option<&str>) {
+        self.paused_code = error.map(|error| PausedCode {
+            source: self.code.clone(),
+            error: error.to_owned(),
+        });
     }
 }
 
@@ -55,10 +85,13 @@ pub(crate) enum ChatboxProgram {
 }
 
 impl ChatboxProgram {
-    pub(crate) fn from_settings(settings: &ChatboxSettings) -> Option<Arc<Self>> {
+    pub(crate) fn from_settings(
+        settings: &ChatboxSettings,
+        script: &Arc<Script>,
+    ) -> Option<Arc<Self>> {
         settings.enabled.then(|| {
             Arc::new(if settings.code_mode {
-                Self::Code(Arc::new(Script::new(&settings.code)))
+                Self::Code(Arc::clone(script))
             } else {
                 Self::Template(Box::new(ChatTemplate::compile(&settings.template)))
             })
@@ -76,21 +109,45 @@ impl ChatboxProgram {
         }
     }
 
-    pub(crate) async fn render(
+    pub(crate) async fn messages(
         &self,
         bpm: NonZeroU16,
         snapshot: HeartRateSnapshot,
-    ) -> anyhow::Result<String> {
+        bpm_path: &str,
+    ) -> anyhow::Result<Vec<OscMessage>> {
         match self {
-            Self::Template(template) => Ok(template.render(bpm)?),
+            Self::Template(template) => Ok(vec![chat_message(template.render(bpm)?)]),
             Self::Code(script) => {
-                let script = Arc::clone(script);
-                tokio::task::spawn_blocking(move || {
-                    script.render(bpm.get(), snapshot.bpm_history())
+                if script.failure().is_some() {
+                    return Ok(Vec::new());
+                }
+                let worker = Arc::clone(script);
+                let bpm_path = bpm_path.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    worker.run(bpm.get(), snapshot.bpm_history(), &bpm_path)
                 })
-                .await?
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let error = anyhow::Error::from(error);
+                        script.pause(format!("{error:#}"));
+                        Err(error)
+                    }
+                }
             }
         }
+    }
+}
+
+pub(crate) fn chat_message(text: String) -> OscMessage {
+    OscMessage {
+        addr: CHATBOX_INPUT.into(),
+        args: vec![
+            OscType::String(text),
+            OscType::Bool(true),
+            OscType::Bool(false),
+        ],
     }
 }
 
@@ -248,7 +305,12 @@ mod tests {
     use super::*;
 
     fn render_code(source: &str, bpm: u16, history: &[u16]) -> anyhow::Result<String> {
-        Script::new(source).render(bpm, history)
+        let messages = Script::new(source).run(bpm, history, "/avatar/parameters/BPM")?;
+        assert_eq!(messages[0].addr, CHATBOX_INPUT);
+        let OscType::String(text) = &messages[0].args[0] else {
+            panic!("expected chat text");
+        };
+        Ok(text.clone())
     }
 
     #[test]
@@ -310,6 +372,20 @@ mod tests {
     }
 
     #[test]
+    fn restored_settings_pause_only_the_source_that_failed() {
+        let mut settings = ChatboxSettings {
+            code: "function main() {}".into(),
+            ..Default::default()
+        };
+        settings.remember_script_failure(Some("previous runtime error"));
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut restored: ChatboxSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.script().failure(), Some("previous runtime error"));
+        restored.code.push('\n');
+        assert_eq!(restored.script().failure(), None);
+    }
+
+    #[test]
     fn default_code_handles_ranges_random_options_and_recent_trends() {
         let cases: &[(u16, &[u16], f64, &str)] = &[
             (69, &[69], 0.0, "♡ 69"),
@@ -331,10 +407,12 @@ mod tests {
 
     #[test]
     fn code_return_value_is_bounded_and_execution_can_be_interrupted() {
-        let oversized = r#"function render() { return "a".repeat(143) + "\0💓tail"; }"#;
+        let oversized = r#"function main(ctx) {
+            ctx.send_osc({ path: "/chatbox/input", params: ["a".repeat(143) + "\0💓tail", true, false] });
+        }"#;
         assert_eq!(render_code(oversized, 82, &[82]).unwrap(), "a".repeat(143));
         assert!(render_code("function render() { return 82; }", 82, &[82]).is_err());
-        let error = render_code("function render() { while (true) {} }", 82, &[82]).unwrap_err();
+        let error = render_code("function main() { while (true) {} }", 82, &[82]).unwrap_err();
         assert_eq!(error.to_string(), "JavaScript execution timed out");
     }
 }
