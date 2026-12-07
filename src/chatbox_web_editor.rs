@@ -1,13 +1,11 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    io::Read as _,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use flate2::bufread::GzDecoder;
 use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
 use tokio::sync::{mpsc, watch};
@@ -15,19 +13,20 @@ use wry::{
     http::{Response, StatusCode},
     WebViewBuilder,
 };
+#[cfg(compressed_editor_assets)]
+use {flate2::bufread::GzDecoder, std::io::Read as _};
 
 use crate::{chatbox::MAX_CODE_BYTES, chatbox_script::SyntaxDiagnostic};
 
-const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.js.gz"));
-const STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.css.gz"));
-const EDITOR_WORKER: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/chatbox-editor/editor.worker.js.gz"
-));
-const TYPESCRIPT_WORKER: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/chatbox-editor/typescript.worker.js.gz"
-));
+macro_rules! editor_asset {
+    ($name:literal) => {{
+        #[cfg(compressed_editor_assets)]
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/", $name, ".gz"));
+        #[cfg(not(compressed_editor_assets))]
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/", $name));
+        bytes as &'static [u8]
+    }};
+}
 const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 #[cfg(target_os = "windows")]
 const IPC_ORIGIN: &str = "http://chatbox-editor.localhost";
@@ -282,20 +281,28 @@ impl Drop for WebEditorSession {
 
 fn editor_response(path: &str, html: &[u8]) -> Response<Cow<'static, [u8]>> {
     let (mime, body) = match path {
-        "/" => ("text/html; charset=utf-8", html.to_vec()),
+        "/" => ("text/html; charset=utf-8", Cow::Owned(html.to_vec())),
         _ => {
-            let (mime, compressed) = match path {
-                "/editor.css" => ("text/css", STYLE),
-                "/editor.js" => ("text/javascript", BUNDLE),
-                "/editor.worker.js" => ("text/javascript", EDITOR_WORKER),
-                "/typescript.worker.js" => ("text/javascript", TYPESCRIPT_WORKER),
+            let (mime, asset) = match path {
+                "/editor.css" => ("text/css", editor_asset!("editor.css")),
+                "/editor.js" => ("text/javascript", editor_asset!("editor.js")),
+                "/editor.worker.js" => ("text/javascript", editor_asset!("editor.worker.js")),
+                "/typescript.worker.js" => {
+                    ("text/javascript", editor_asset!("typescript.worker.js"))
+                }
                 _ => return asset_error(StatusCode::NOT_FOUND),
             };
-            let mut body = Vec::new();
-            if let Err(error) = GzDecoder::new(compressed).read_to_end(&mut body) {
-                tracing::error!(%path, %error, "Could not decompress chatbox editor asset");
-                return asset_error(StatusCode::INTERNAL_SERVER_ERROR);
-            }
+            #[cfg(compressed_editor_assets)]
+            let body = {
+                let mut decoded = Vec::new();
+                if let Err(error) = GzDecoder::new(asset).read_to_end(&mut decoded) {
+                    tracing::error!(%path, %error, "Could not decompress chatbox editor asset");
+                    return asset_error(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                Cow::Owned(decoded)
+            };
+            #[cfg(not(compressed_editor_assets))]
+            let body = Cow::Borrowed(asset);
             (mime, body)
         }
     };
@@ -304,7 +311,7 @@ fn editor_response(path: &str, html: &[u8]) -> Response<Cow<'static, [u8]>> {
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer")
-        .body(Cow::Owned(body))
+        .body(body)
         .unwrap()
 }
 
@@ -488,7 +495,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_editor_serves_decompressed_styles_scripts_and_workers() {
+    fn offline_editor_serves_styles_scripts_and_workers() {
         for (path, mime, expected) in [
             ("/editor.css", "text/css", ".monaco-editor"),
             ("/editor.js", "text/javascript", "chatboxEditor"),
@@ -502,6 +509,11 @@ mod tests {
             let response = editor_response(path, &[]);
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert_eq!(response.headers()["Content-Type"], mime, "{path}");
+            assert_eq!(
+                matches!(response.body(), Cow::Owned(_)),
+                cfg!(compressed_editor_assets),
+                "{path}"
+            );
             let body = std::str::from_utf8(response.body()).unwrap();
             assert!(body.contains(expected), "{path}");
         }

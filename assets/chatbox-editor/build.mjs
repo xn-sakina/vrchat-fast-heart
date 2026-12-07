@@ -3,7 +3,8 @@ import { gzipSync } from "node:zlib";
 import { wasmBinaryPromise } from "@shikijs/engine-oniguruma/wasm-inlined";
 import { build } from "esbuild";
 
-const cargoOutput = process.argv[2];
+const [cargoOutput, mode] = process.argv.slice(2);
+const compress = mode === "--gzip";
 const { metafile, outputFiles } = await build({
   entryPoints: {
     "editor": "editor.js",
@@ -43,20 +44,20 @@ const { metafile, outputFiles } = await build({
     },
   }],
   outdir: cargoOutput ?? "dist",
-  write: !cargoOutput,
+  write: !compress,
 });
 
 if (Object.keys(metafile.inputs).some((file) => file.endsWith("/dompurify/dompurify.js"))) {
   throw new Error("The build still includes Monaco's embedded DOMPurify");
 }
-if (cargoOutput) {
-  // Keep the embedded resources small while still serving the editor offline.
+if (compress) {
+  // Pack release assets while keeping development builds on esbuild's direct write path.
   await mkdir(cargoOutput, { recursive: true });
   await Promise.all(outputFiles.map(({ path, contents }) =>
     writeFile(`${path}.gz`, gzipSync(contents, { level: 9 })),
   ));
-  process.exit(0);
 }
+if (cargoOutput) process.exit(0);
 
 const bundledPackages = new Set(["quickjs-wasi"]);
 for (const path of Object.keys(metafile.inputs)) {

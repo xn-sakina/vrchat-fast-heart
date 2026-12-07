@@ -24,10 +24,14 @@ fn build_chatbox_editor() {
     }
     let output =
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("chatbox-editor");
-    let status = std::process::Command::new("node")
-        .current_dir(editor)
-        .args(["build.mjs"])
-        .arg(output)
+    let mut command = std::process::Command::new("node");
+    command.current_dir(editor).arg("build.mjs").arg(output);
+    println!("cargo:rustc-check-cfg=cfg(compressed_editor_assets)");
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        println!("cargo:rustc-cfg=compressed_editor_assets");
+        command.arg("--gzip");
+    }
+    let status = command
         .status()
         .expect("Building the chatbox editor requires Node.js");
     assert!(
