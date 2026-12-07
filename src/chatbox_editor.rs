@@ -67,6 +67,7 @@ pub(crate) fn new_chatbox_input(
             .line_number(false)
             .searchable(false)
             .soft_wrap(true)
+            .max_utf16_len(MAX_LENGTH)
             .default_value(source.to_owned());
         let _ = input.render(window, cx);
         input
@@ -105,34 +106,21 @@ struct ChatboxDraft {
 }
 
 impl ChatboxDraft {
-    fn new(
-        settings: ChatboxSettings,
-        input: &Entity<InputState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let template_changes =
-            cx.subscribe_in(input, window, move |draft, input, event, window, cx| {
-                if !matches!(event, InputEvent::Change) {
-                    return;
-                }
-                let source = input.read(cx).value();
-                let length = chatbox::character_count(&source);
-                if source.as_ref() == draft.settings.template {
-                    return;
-                }
-                if length > MAX_LENGTH && length >= draft.template_length {
-                    input.update(cx, |input, cx| {
-                        input.set_value(draft.settings.template.clone(), window, cx);
-                    });
-                    return;
-                }
-                draft.unknown_variable = draft.syntax.has_unknown_variable(&source);
-                draft.template_length = length;
-                draft.template_preview = preview_text(&source);
-                draft.settings.template = source.to_string();
-                cx.notify();
-            });
+    fn new(settings: ChatboxSettings, input: &Entity<InputState>, cx: &mut Context<Self>) -> Self {
+        let template_changes = cx.subscribe(input, |draft, input, event, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let source = input.read(cx).value();
+            if source.as_ref() == draft.settings.template {
+                return;
+            }
+            draft.unknown_variable = draft.syntax.has_unknown_variable(&source);
+            draft.template_length = chatbox::character_count(&source);
+            draft.template_preview = preview_text(&source);
+            draft.settings.template = source.to_string();
+            cx.notify();
+        });
         let template_length = chatbox::character_count(&settings.template);
         let mut syntax = ChatboxSyntax::new();
         Self {
@@ -337,7 +325,7 @@ impl FastHeartApp {
             .unwrap_or_else(|| new_chatbox_input(&settings.template, window, cx));
         let input_focus = input.focus_handle(cx);
         let start_in_template = !settings.code_mode;
-        let draft = cx.new(|cx| ChatboxDraft::new(settings, &input, window, cx));
+        let draft = cx.new(|cx| ChatboxDraft::new(settings, &input, cx));
         let switch_focus = cx.focus_handle();
 
         let close_draft = draft.clone();

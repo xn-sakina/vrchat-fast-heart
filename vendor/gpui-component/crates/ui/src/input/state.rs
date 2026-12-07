@@ -299,6 +299,7 @@ pub struct InputState {
     pub(super) soft_wrap: bool,
     pub(super) pattern: Option<regex::Regex>,
     pub(super) validate: Option<Box<dyn Fn(&str, &mut Context<Self>) -> bool + 'static>>,
+    max_utf16_len: Option<usize>,
     pub(crate) scroll_handle: ScrollHandle,
     /// A byte offset to reveal with the next layout's text and viewport sizes.
     pub(super) pending_reveal: Option<usize>,
@@ -397,6 +398,7 @@ impl InputState {
             loading: false,
             pattern: None,
             validate: None,
+            max_utf16_len: None,
             mode: InputMode::SingleLine,
             last_layout: None,
             last_bounds: None,
@@ -788,6 +790,13 @@ impl InputState {
     pub fn validate(mut self, f: impl Fn(&str, &mut Context<Self>) -> bool + 'static) -> Self {
         debug_assert!(self.mode.is_single_line());
         self.validate = Some(Box::new(f));
+        self
+    }
+
+    /// Limit edits to this many UTF-16 code units. Edits that shorten an
+    /// existing value over the limit are also allowed.
+    pub fn max_utf16_len(mut self, limit: usize) -> Self {
+        self.max_utf16_len = Some(limit);
         self
     }
 
@@ -1223,6 +1232,14 @@ impl InputState {
                 )
                 .unwrap_or("".into());
 
+            if let Some(limit) = self.max_utf16_len {
+                let indent_length =
+                    tab_indent.encode_utf16().count() * selected_text.split('\n').count();
+                if indent_length > limit.saturating_sub(self.text.len_utf16()) {
+                    return;
+                }
+            }
+
             for line in selected_text.split('\n') {
                 self.replace_text_in_range_silent(
                     Some(self.range_to_utf16(&(offset..offset))),
@@ -1244,6 +1261,9 @@ impl InputState {
         } else {
             // Selected none
             let offset = self.selected_range.start;
+            if self.exceeds_text_limit(&(offset..offset), &tab_indent) {
+                return;
+            }
             self.replace_text_in_range_silent(
                 Some(self.range_to_utf16(&(offset..offset))),
                 &tab_indent,
@@ -1868,6 +1888,16 @@ impl InputState {
         self.select_to(offset, cx);
     }
 
+    fn exceeds_text_limit(&self, range: &Range<usize>, text: &str) -> bool {
+        let Some(limit) = self.max_utf16_len else {
+            return false;
+        };
+        let current_length = self.text.len_utf16();
+        let replaced_length = self.range_to_utf16(range).len();
+        let new_length = current_length - replaced_length + text.encode_utf16().count();
+        new_length > limit && new_length >= current_length
+    }
+
     fn is_valid_input(&self, new_text: &str, cx: &mut Context<Self>) -> bool {
         if new_text.is_empty() {
             return true;
@@ -2073,6 +2103,10 @@ impl EntityInputHandler for InputState {
             }))
             .unwrap_or(self.selected_range.into());
 
+        if self.exceeds_text_limit(&range, new_text) {
+            return;
+        }
+
         let old_text = self.text.clone();
         self.text.replace(range.clone(), new_text);
 
@@ -2129,8 +2163,6 @@ impl EntityInputHandler for InputState {
             return;
         }
 
-        self.lsp.reset();
-
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -2140,6 +2172,11 @@ impl EntityInputHandler for InputState {
             }))
             .unwrap_or(self.selected_range.into());
 
+        if self.exceeds_text_limit(&range, new_text) {
+            return;
+        }
+
+        self.lsp.reset();
         let old_text = self.text.clone();
         self.text.replace(range.clone(), new_text);
 
