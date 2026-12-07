@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
 use crate::chatbox::{ChatboxProgram, ChatboxSettings};
 use crate::chatbox_editor::new_chatbox_input;
 use crate::chatbox_script::Script;
+use crate::chatbox_web_editor::WebCodeEditor;
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
@@ -153,6 +155,50 @@ struct PersistRequest {
     success: PersistSuccess,
 }
 
+enum PendingWrite {
+    Config(PersistRequest),
+    Live(Arc<Mutex<Option<PersistRequest>>>),
+}
+
+struct SettingsWriter {
+    queue: mpsc::Sender<PendingWrite>,
+    pending_live: Option<Arc<Mutex<Option<PersistRequest>>>>,
+}
+
+impl SettingsWriter {
+    fn submit(&mut self, mut request: PersistRequest) -> bool {
+        if matches!(request.success, PersistSuccess::Config(_)) {
+            if self.queue.try_send(PendingWrite::Config(request)).is_err() {
+                return false;
+            }
+            self.pending_live = None;
+            return true;
+        }
+
+        if let Some(pending) = &self.pending_live {
+            let mut pending = pending.lock().expect("settings writer slot");
+            if let Some(older) = pending.as_mut() {
+                if matches!(request.success, PersistSuccess::Silent) {
+                    std::mem::swap(&mut request.success, &mut older.success);
+                }
+                *older = request;
+                return true;
+            }
+        }
+
+        let pending = Arc::new(Mutex::new(Some(request)));
+        if self
+            .queue
+            .try_send(PendingWrite::Live(pending.clone()))
+            .is_err()
+        {
+            return false;
+        }
+        self.pending_live = Some(pending);
+        true
+    }
+}
+
 pub struct AppState {
     pub bluetooth: BluetoothState,
     pub device: DeviceState,
@@ -208,6 +254,15 @@ impl AppState {
             shutting_down: false,
         }
     }
+    fn push_heart_rate_history(&mut self, snapshot: &HeartRateSnapshot) {
+        if self.heart_rate_history.len() >= HEART_RATE_HISTORY_LIMIT {
+            self.heart_rate_history.pop_front();
+        }
+        self.heart_rate_history.push_back(HeartRateHistoryPoint {
+            bpm: snapshot.bpm,
+            received_at: snapshot.received_at,
+        });
+    }
 }
 
 pub struct FastHeartApp {
@@ -227,7 +282,7 @@ pub struct FastHeartApp {
     keep_alive_handle: Option<JoinHandle<()>>,
     report_handle: Option<JoinHandle<()>>,
     http_receiver_handle: Option<JoinHandle<()>>,
-    settings_save_tx: Option<mpsc::UnboundedSender<PersistRequest>>,
+    settings_writer: Option<SettingsWriter>,
     settings_writer_handle: Option<JoinHandle<()>>,
     retired_task_handles: Vec<JoinHandle<()>>,
     pub(crate) host_input: Entity<InputState>,
@@ -235,6 +290,8 @@ pub struct FastHeartApp {
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
     pub(crate) next_chatbox_input: Option<Entity<InputState>>,
+    pub(crate) chatbox_web_editor: Option<Rc<WebCodeEditor>>,
+    pub(crate) chatbox_validation_slot: Arc<tokio::sync::Mutex<()>>,
     pub(crate) chatbox_error: Option<gpui::SharedString>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,
@@ -258,7 +315,8 @@ impl FastHeartApp {
         shutdown_signal_rx: std_mpsc::Receiver<()>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(512);
-        let (settings_save_tx, settings_save_rx) = mpsc::unbounded_channel();
+        // One explicit config save and one coalesced live write on each side of it.
+        let (settings_save_tx, settings_save_rx) = mpsc::channel(3);
         let settings = match config::load_settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -421,7 +479,10 @@ impl FastHeartApp {
             keep_alive_handle: Some(keep_alive_handle),
             report_handle: None,
             http_receiver_handle,
-            settings_save_tx: Some(settings_save_tx),
+            settings_writer: Some(SettingsWriter {
+                queue: settings_save_tx,
+                pending_live: None,
+            }),
             settings_writer_handle: Some(settings_writer_handle),
             retired_task_handles: Vec::new(),
             host_input,
@@ -429,6 +490,8 @@ impl FastHeartApp {
             path_input,
             batch_osc_input,
             next_chatbox_input,
+            chatbox_web_editor: None,
+            chatbox_validation_slot: Arc::default(),
             chatbox_error: None,
             batch_osc_feedback: None,
             batch_osc_sending: false,
@@ -586,7 +649,7 @@ impl FastHeartApp {
             }
             AppEvent::HeartRateUpdated(snapshot) => {
                 self.state.latest_heart_rate = Some(snapshot.clone());
-                self.push_heart_rate_history(&snapshot);
+                self.state.push_heart_rate_history(&snapshot);
                 self.try_resume_report_after_reconnect();
             }
             AppEvent::LastDeviceSaved {
@@ -806,6 +869,9 @@ impl FastHeartApp {
     }
 
     pub(crate) fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state.config, ConfigState::Saving) {
+            return;
+        }
         self.state.config = ConfigState::Saving;
         match self.state.draft_settings.validate(&self.state.settings) {
             Ok(settings) => {
@@ -815,9 +881,9 @@ impl FastHeartApp {
                     success: PersistSuccess::Config(settings),
                 };
                 if self
-                    .settings_save_tx
-                    .as_ref()
-                    .is_none_or(|tx| tx.send(request).is_err())
+                    .settings_writer
+                    .as_mut()
+                    .is_none_or(|writer| !writer.submit(request))
                 {
                     self.state.config = ConfigState::Clean;
                     self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
@@ -863,12 +929,11 @@ impl FastHeartApp {
         );
 
         let settings = self.state.settings.clone();
-        if self.settings_save_tx.as_ref().is_none_or(|tx| {
-            tx.send(PersistRequest {
+        if self.settings_writer.as_mut().is_none_or(|writer| {
+            !writer.submit(PersistRequest {
                 settings,
                 success: PersistSuccess::Language(language),
             })
-            .is_err()
         }) {
             self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
         }
@@ -923,9 +988,6 @@ impl FastHeartApp {
             .filter(|_| settings.enabled && settings.code_mode)
             .map(|compiled| Arc::new(ChatboxProgram::Code(Arc::new(compiled))))
             .or_else(|| ChatboxProgram::from_settings(&settings));
-        if let Some(program) = &program {
-            program.prepare(&self.runtime);
-        }
         self.chatbox_tx.send_replace(program);
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
@@ -1089,9 +1151,9 @@ impl FastHeartApp {
             success: PersistSuccess::Silent,
         };
         if self
-            .settings_save_tx
-            .as_ref()
-            .is_none_or(|tx| tx.send(request).is_err())
+            .settings_writer
+            .as_mut()
+            .is_none_or(|writer| !writer.submit(request))
         {
             self.push_log_key(LogLevel::Error, i18n::keys::LOG_CONFIG_WRITER_STOPPED);
         }
@@ -1131,18 +1193,6 @@ impl FastHeartApp {
         }
     }
 
-    fn push_heart_rate_history(&mut self, snapshot: &HeartRateSnapshot) {
-        if self.state.heart_rate_history.len() >= HEART_RATE_HISTORY_LIMIT {
-            self.state.heart_rate_history.pop_front();
-        }
-        self.state
-            .heart_rate_history
-            .push_back(HeartRateHistoryPoint {
-                bpm: snapshot.bpm,
-                received_at: snapshot.received_at,
-            });
-    }
-
     fn shutdown(&mut self) {
         if self.state.shutting_down {
             return;
@@ -1158,7 +1208,7 @@ impl FastHeartApp {
         self.shutdown.cancel();
         // Closing the only sender lets the serialized writer drain all queued
         // settings snapshots and then finish normally.
-        self.settings_save_tx.take();
+        self.settings_writer.take();
         self.push_log_key(LogLevel::Info, i18n::keys::LOG_APP_EXITING);
         self.wait_for_shutdown_tasks();
     }
@@ -1310,11 +1360,19 @@ impl Drop for FastHeartApp {
 }
 
 async fn run_settings_writer(
-    mut requests: mpsc::UnboundedReceiver<PersistRequest>,
+    mut requests: mpsc::Receiver<PendingWrite>,
     events: mpsc::Sender<AppEvent>,
     mut persisted_settings: Settings,
 ) {
-    while let Some(mut request) = requests.recv().await {
+    while let Some(pending) = requests.recv().await {
+        let mut request = match pending {
+            PendingWrite::Config(request) => request,
+            PendingWrite::Live(slot) => slot
+                .lock()
+                .expect("settings writer slot")
+                .take()
+                .expect("queued settings write"),
+        };
         // Live settings queued during a target save carry the old target until
         // the UI receives ConfigSaved. Preserve the target already on disk.
         if !matches!(request.success, PersistSuccess::Config(_)) {
@@ -1429,4 +1487,66 @@ fn subscribe_input(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_history_keeps_only_the_latest_points() {
+        let mut state = AppState::new(Settings::default());
+        for bpm in 1..=10_000 {
+            state.push_heart_rate_history(&HeartRateSnapshot::new(bpm));
+        }
+        let expected = (10_001 - HEART_RATE_HISTORY_LIMIT as u16)..=10_000;
+        assert!(state
+            .heart_rate_history
+            .iter()
+            .map(|point| point.bpm)
+            .eq(expected));
+    }
+
+    #[test]
+    fn settings_writer_coalesces_live_saves_without_reordering_config() {
+        let (queue, mut pending) = mpsc::channel(3);
+        let mut writer = SettingsWriter {
+            queue,
+            pending_live: None,
+        };
+        let request = |code: String, success| {
+            let mut settings = Settings::default();
+            settings.chatbox.code = code;
+            PersistRequest { settings, success }
+        };
+        assert!(writer.submit(request("before".into(), PersistSuccess::Silent)));
+        let config = Settings::default();
+        assert!(writer.submit(request("config".into(), PersistSuccess::Config(config))));
+        let language = Settings::default().language;
+        assert!(writer.submit(request(
+            "language".into(),
+            PersistSuccess::Language(language)
+        )));
+        for revision in 1..=1_000 {
+            assert!(writer.submit(request(revision.to_string(), PersistSuccess::Silent)));
+        }
+
+        let take_live = |message| match message {
+            PendingWrite::Live(slot) => slot.lock().unwrap().take().unwrap(),
+            _ => panic!("expected live settings"),
+        };
+        let first = take_live(pending.try_recv().unwrap());
+        assert_eq!(first.settings.chatbox.code, "before");
+        assert!(matches!(pending.try_recv(), Ok(PendingWrite::Config(_))));
+        let last = take_live(pending.try_recv().unwrap());
+        assert_eq!(last.settings.chatbox.code, "1000");
+        assert!(matches!(last.success, PersistSuccess::Language(saved) if saved == language));
+        assert!(pending.try_recv().is_err());
+
+        assert!(writer.submit(request("after".into(), PersistSuccess::Silent)));
+        assert_eq!(
+            take_live(pending.try_recv().unwrap()).settings.chatbox.code,
+            "after"
+        );
+    }
 }

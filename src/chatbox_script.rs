@@ -17,6 +17,7 @@ const RUN_TIME_LIMIT: Duration = Duration::from_millis(200);
 const INIT_FUEL: u64 = 30_000_000;
 const RUN_FUEL: u64 = 3_000_000;
 const JS_MEMORY: i32 = 8 * 1024 * 1024;
+const RETAINED_JS_MEMORY_LIMIT: u32 = 6 * 1024 * 1024;
 const JS_STACK: i32 = 256 * 1024;
 const WASM_MEMORY: usize = 24 * 1024 * 1024;
 const INPUT_CAPACITY: usize = 256;
@@ -138,6 +139,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_renders_release_transient_allocations() {
+        let script = Script::new(
+            r#"
+            let calls = 0;
+            function render() {
+                return ++calls + ":" + new ArrayBuffer(1024 * 1024).byteLength;
+            }
+        "#,
+        );
+        for calls in 1..=40 {
+            assert_eq!(script.render(80, &[]).unwrap(), format!("{calls}:1048576"));
+        }
+    }
+
+    #[test]
+    fn accumulated_script_state_evicts_the_vm_and_allows_the_next_render() {
+        let script = Script::new(
+            r#"
+            const history = [];
+            function render() {
+                history.push(new ArrayBuffer(1024 * 1024));
+                return String(history.length);
+            }
+        "#,
+        );
+        for calls in 1..=5 {
+            assert_eq!(script.render(80, &[]).unwrap(), calls.to_string());
+        }
+        let error = script.render(80, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains("retained too much memory"),
+            "{error}"
+        );
+        assert_eq!(script.render(80, &[]).unwrap(), "1");
+    }
+
+    #[test]
     #[ignore]
     fn measure_default_script() {
         let script = Script::new(include_str!("chatbox_default.js"));
@@ -184,11 +222,16 @@ impl Script {
             .map_err(|_| anyhow!("JavaScript worker failed"))?;
         let vm = self.prepare_cached(&mut cached)?;
         let result = vm.render(bpm, history);
-        // A Wasm trap can leave the C engine midway through an operation.
-        if result
+        // A trap can leave the engine midway through an operation.
+        let trapped = result
             .as_ref()
-            .is_err_and(|error| error.is::<wasmi::Error>())
-        {
+            .is_err_and(|error| error.is::<wasmi::Error>());
+        let memory = if trapped {
+            Ok(())
+        } else {
+            vm.check_retained_memory()
+        };
+        if trapped || memory.is_err() {
             *cached = None;
         }
         if result
@@ -200,6 +243,7 @@ impl Script {
         {
             bail!("JavaScript execution timed out");
         }
+        memory?;
         result
     }
 
@@ -378,6 +422,17 @@ impl Vm {
         };
         self.call::<_, ()>("qjs_free_value", result)?;
         text
+    }
+
+    fn check_retained_memory(&mut self) -> Result<()> {
+        if self.call::<_, u32>("qjs_get_allocated_size", ())? >= RETAINED_JS_MEMORY_LIMIT {
+            self.call::<_, ()>("qjs_run_gc", ())?;
+            ensure!(
+                self.call::<_, u32>("qjs_get_allocated_size", ())? < RETAINED_JS_MEMORY_LIMIT,
+                "JavaScript template retained too much memory"
+            );
+        }
+        Ok(())
     }
 
     fn call<P: WasmParams, R: WasmResults>(&mut self, name: &str, params: P) -> Result<R> {

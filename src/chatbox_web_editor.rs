@@ -1,16 +1,17 @@
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use wry::{http::Response, WebViewBuilder};
 
-use crate::chatbox_script::SyntaxDiagnostic;
+use crate::{chatbox::MAX_CODE_BYTES, chatbox_script::SyntaxDiagnostic};
 
 const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.js"));
 const STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/chatbox-editor/editor.css"));
@@ -29,6 +30,7 @@ const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_IPC_BYTES: usize = MAX_CLIPBOARD_BYTES * 6 + 256;
 const CLIPBOARD_QUEUE_SIZE: usize = 8;
 const IPC_REQUESTS_PER_SECOND: u8 = 32;
+const MAX_SOURCE_REPLY_BYTES: usize = MAX_CODE_BYTES * 6 + 64;
 const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
@@ -37,32 +39,40 @@ const HTML: &str = r#"<!doctype html>
 <style>
   html, body, #editor { height: 100%; margin: 0; overflow: hidden; }
   body { font: 13px system-ui; color-scheme: light dark; }
+  #editor .margin-view-overlays .line-numbers { margin-left: 3px; }
 </style>
 <div id="editor"></div>
 <script nonce="editor" type="application/json" id="settings">"#;
 
+struct ClipboardSession {
+    id: u32,
+    requests: mpsc::Sender<ClipboardRequest>,
+}
+
 pub(crate) struct WebCodeEditor {
-    pub(crate) view: Entity<WebView>,
+    view: Entity<WebView>,
+    ready: watch::Receiver<bool>,
+    next_session: Cell<u32>,
+    clipboard: Rc<RefCell<Option<ClipboardSession>>>,
+}
+
+pub(crate) struct WebEditorSession {
+    host: Rc<WebCodeEditor>,
+    id: u32,
     _clipboard_task: Task<()>,
 }
 
 impl WebCodeEditor {
-    pub(crate) fn new(
-        source: &str,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<(Self, mpsc::Receiver<()>)> {
-        let (ready, receive) = mpsc::channel(1);
+    pub(crate) fn new(window: &mut Window, cx: &mut App) -> Result<Self> {
+        let (ready, receive) = watch::channel(false);
         let color = gpui::Rgba::from(cx.theme().background);
         let channel = |value: f32| (value * 255.).round() as u8;
-        let (clipboard, mut clipboard_requests) = mpsc::channel(CLIPBOARD_QUEUE_SIZE);
+        let active_clipboard = Rc::new(RefCell::new(None::<ClipboardSession>));
+        let clipboard = active_clipboard.clone();
         let ipc_token = uuid::Uuid::new_v4().to_string();
         let ipc_budget = Cell::new((Instant::now(), 0));
         let encoded = serde_json::json!({
-            "code": source,
-            "dark": cx.theme().is_dark(),
-            "enabled": enabled,
+            "maxCodeBytes": MAX_CODE_BYTES,
             "macOS": cfg!(target_os = "macos"),
             "ipcToken": &ipc_token,
             "maxClipboardBytes": MAX_CLIPBOARD_BYTES,
@@ -123,10 +133,14 @@ impl WebCodeEditor {
                 }
                 match parse_editor_request(request.body(), &ipc_token) {
                     Some(EditorRequest::Ready) => {
-                        let _ = ready.try_send(());
+                        ready.send_replace(true);
                     }
-                    Some(EditorRequest::Clipboard { operation }) => {
-                        let _ = clipboard.try_send(operation);
+                    Some(EditorRequest::Clipboard { session, operation }) => {
+                        if let Some(active) =
+                            clipboard.borrow().as_ref().filter(|s| s.id == session)
+                        {
+                            let _ = active.requests.try_send(operation);
+                        }
                     }
                     _ => {}
                 }
@@ -138,10 +152,51 @@ impl WebCodeEditor {
         };
         let editor = builder.build_as_child(window)?;
         let view = cx.new(|cx| WebView::new(editor, window, cx));
-        let weak_view = view.downgrade();
+        Ok(Self {
+            view,
+            ready: receive,
+            next_session: Cell::new(0),
+            clipboard: active_clipboard,
+        })
+    }
+
+    pub(crate) fn ready(&self) -> watch::Receiver<bool> {
+        self.ready.clone()
+    }
+
+    pub(crate) fn retry(&self, cx: &App) -> Result<()> {
+        if !*self.ready.borrow() {
+            self.view.read(cx).reload()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        self: &Rc<Self>,
+        source: &str,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<WebEditorSession> {
+        anyhow::ensure!(self.clipboard.borrow().is_none(), "OSC editor already open");
+        let id = self.next_session.get().wrapping_add(1);
+        self.next_session.set(id);
+        let arguments = serde_json::json!({
+            "id": id,
+            "code": source,
+            "enabled": enabled,
+            "dark": cx.theme().is_dark(),
+        });
+        let (requests, mut receive) = mpsc::channel(CLIPBOARD_QUEUE_SIZE);
+        self.view
+            .read(cx)
+            .evaluate_script(&format!("window.chatboxEditor?.open({arguments})"))?;
+        *self.clipboard.borrow_mut() = Some(ClipboardSession { id, requests });
+
+        let weak_view = self.view.downgrade();
         let window = window.window_handle();
         let clipboard_task = cx.spawn(async move |cx| {
-            while let Some(request) = clipboard_requests.recv().await {
+            while let Some(request) = receive.recv().await {
                 let Ok(true) = window.update(cx, |_, window, cx| {
                     let Some(view) = weak_view.upgrade() else {
                         return false;
@@ -150,57 +205,87 @@ impl WebCodeEditor {
                     let allowed = window.is_window_active()
                         && view.visible()
                         && editor_has_focus(view, window, cx);
-                    handle_clipboard(request, view, allowed, cx);
+                    handle_clipboard(request, id, view, allowed, cx);
                     true
                 }) else {
                     break;
                 };
             }
         });
-        Ok((
-            Self {
-                view,
-                _clipboard_task: clipboard_task,
-            },
-            receive,
-        ))
+        Ok(WebEditorSession {
+            host: self.clone(),
+            id,
+            _clipboard_task: clipboard_task,
+        })
+    }
+}
+
+impl WebEditorSession {
+    pub(crate) fn view(&self) -> &Entity<WebView> {
+        &self.host.view
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &App) {
-        let view = self.view.read(cx);
-        view.focus_handle(cx).focus(window);
-        let _ = view.focus();
-        let _ = view.evaluate_script("window.chatboxEditor?.focus()");
-    }
-
-    pub(crate) fn set_enabled(&self, enabled: bool, cx: &App) {
-        let _ = self.view.read(cx).evaluate_script(if enabled {
-            "window.chatboxEditor?.setEnabled(true)"
-        } else {
-            "window.chatboxEditor?.setEnabled(false)"
+    pub(crate) fn close(self, cx: &mut App) {
+        self.revoke_clipboard();
+        self.view().update(cx, |view, _| {
+            view.hide();
+            let _ = view.evaluate_script(&format!("window.chatboxEditor?.close({})", self.id));
         });
     }
 
+    fn revoke_clipboard(&self) {
+        let mut clipboard = self.host.clipboard.borrow_mut();
+        if clipboard
+            .as_ref()
+            .is_some_and(|session| session.id == self.id)
+        {
+            clipboard.take();
+        }
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &App) {
+        let view = self.view().read(cx);
+        view.focus_handle(cx).focus(window);
+        let _ = view.focus();
+        let _ = view.evaluate_script(&format!("window.chatboxEditor?.focus({})", self.id));
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool, cx: &App) {
+        let _ = self.view().read(cx).evaluate_script(&format!(
+            "window.chatboxEditor?.setEnabled({}, {enabled})",
+            self.id
+        ));
+    }
+
     pub(crate) fn read_source(&self, cx: &App) -> Result<mpsc::Receiver<String>> {
-        self.evaluate("window.chatboxEditor?.read()", cx)
+        self.evaluate(&format!("window.chatboxEditor?.read({})", self.id), cx)
     }
 
     fn evaluate(&self, script: &str, cx: &App) -> Result<mpsc::Receiver<String>> {
         let (send, receive) = mpsc::channel(1);
-        self.view
+        self.view()
             .read(cx)
             .evaluate_script_with_callback(script, move |json| {
-                let _ = send.try_send(json);
+                if json.len() <= MAX_SOURCE_REPLY_BYTES {
+                    let _ = send.try_send(json);
+                }
             })?;
         Ok(receive)
     }
 
     pub(crate) fn show_syntax_error(&self, diagnostic: &SyntaxDiagnostic, cx: &App) -> Result<()> {
         let argument = serde_json::to_string(diagnostic)?;
-        self.view.read(cx).evaluate_script(&format!(
-            "window.chatboxEditor?.showSyntaxError({argument})"
+        self.view().read(cx).evaluate_script(&format!(
+            "window.chatboxEditor?.showSyntaxError({}, {argument})",
+            self.id
         ))?;
         Ok(())
+    }
+}
+
+impl Drop for WebEditorSession {
+    fn drop(&mut self) {
+        self.revoke_clipboard();
     }
 }
 
@@ -226,7 +311,10 @@ struct EditorMessage {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum EditorRequest {
     Ready,
-    Clipboard { operation: ClipboardRequest },
+    Clipboard {
+        session: u32,
+        operation: ClipboardRequest,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -248,6 +336,7 @@ fn parse_editor_request(body: &str, token: &str) -> Option<EditorRequest> {
     match &message.request {
         EditorRequest::Clipboard {
             operation: ClipboardRequest::Copy { text } | ClipboardRequest::Cut { text, .. },
+            ..
         } if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES => None,
         _ => Some(message.request),
     }
@@ -266,7 +355,13 @@ fn admit_request(budget: &Cell<(Instant, u8)>) -> bool {
     true
 }
 
-fn handle_clipboard(request: ClipboardRequest, view: &WebView, allowed: bool, cx: &App) {
+fn handle_clipboard(
+    request: ClipboardRequest,
+    session: u32,
+    view: &WebView,
+    allowed: bool,
+    cx: &App,
+) {
     let (id, result) = match request {
         ClipboardRequest::Copy { text } => {
             if allowed {
@@ -289,7 +384,7 @@ fn handle_clipboard(request: ClipboardRequest, view: &WebView, allowed: bool, cx
     // The function and argument positions are fixed. Clipboard bytes only
     // appear inside the JSON string produced by serde_json.
     let _ = view.evaluate_script(&format!(
-        "window.chatboxEditor?.completeClipboard({id}, {result})"
+        "window.chatboxEditor?.completeClipboard({session}, {id}, {result})"
     ));
 }
 
@@ -381,10 +476,11 @@ mod tests {
         assert!(!is_editor_url(&format!("{root}editor.js")));
         assert!(!is_editor_url(&format!("{root}?ignored=1")));
 
-        let paste = r#"{"token":"test","request":{"type":"clipboard","operation":{"type":"paste","id":1}}}"#;
+        let paste = r#"{"token":"test","request":{"type":"clipboard","session":1,"operation":{"type":"paste","id":1}}}"#;
         assert!(matches!(
             parse_editor_request(paste, "test"),
             Some(EditorRequest::Clipboard {
+                session: 1,
                 operation: ClipboardRequest::Paste { id: 1 }
             })
         ));
@@ -403,7 +499,7 @@ mod tests {
     fn clipboard_limits_decoded_text_and_rejects_requests_over_budget() {
         let message = serde_json::json!({
             "token": "test",
-            "request": { "type": "clipboard", "operation": {
+            "request": { "type": "clipboard", "session": 1, "operation": {
                 "type": "copy", "text": "x".repeat(MAX_CLIPBOARD_BYTES + 1)
             }}
         });

@@ -310,43 +310,23 @@ async fn run_reporter_inner(
                 {
                     continue;
                 }
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => continue,
-                    result = template.render(bpm, snapshot) => {
-                        let message = match result {
-                            Ok(message) => message,
-                            Err(error) => {
-                                if matches!(template.as_ref(), ChatboxProgram::Code(_)) {
-                                    send_event(&events, AppEvent::ChatboxCodeFailed {
-                                        program: Arc::downgrade(&template),
-                                        error: format!("{error:#}"),
-                                    }).await;
-                                } else {
-                                    let _ = events.try_send(AppEvent::Log(
-                                        LogLevel::Warn,
-                                        i18n::tf(
-                                            settings.language,
-                                            i18n::keys::CHATBOX_SEND_FAILED,
-                                            &[("error", error.to_string())],
-                                        ),
-                                    ));
-                                }
-                                continue;
-                            }
-                        };
-                        if *osc_debug_mode.borrow()
-                            || !latest_heart_rate.borrow().as_ref().is_some_and(|latest| latest.bpm != 0 && latest.is_fresh())
-                            || !chatbox_template.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &template))
-                        {
-                            continue;
-                        }
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => continue,
-                            result = send_chatbox(&socket, target_addr, message) => result,
-                        };
-                        if let Err(error) = result {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                // Wait for the bounded blocking render before stopping the reporter.
+                let result = template.render(bpm, snapshot).await;
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let message = match result {
+                    Ok(message) => message,
+                    Err(error) => {
+                        if matches!(template.as_ref(), ChatboxProgram::Code(_)) {
+                            send_event(&events, AppEvent::ChatboxCodeFailed {
+                                program: Arc::downgrade(&template),
+                                error: format!("{error:#}"),
+                            }).await;
+                        } else {
                             let _ = events.try_send(AppEvent::Log(
                                 LogLevel::Warn,
                                 i18n::tf(
@@ -356,7 +336,29 @@ async fn run_reporter_inner(
                                 ),
                             ));
                         }
+                        continue;
                     }
+                };
+                if *osc_debug_mode.borrow()
+                    || !latest_heart_rate.borrow().as_ref().is_some_and(|latest| latest.bpm != 0 && latest.is_fresh())
+                    || !chatbox_template.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &template))
+                {
+                    continue;
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => continue,
+                    result = send_chatbox(&socket, target_addr, message) => result,
+                };
+                if let Err(error) = result {
+                    let _ = events.try_send(AppEvent::Log(
+                        LogLevel::Warn,
+                        i18n::tf(
+                            settings.language,
+                            i18n::keys::CHATBOX_SEND_FAILED,
+                            &[("error", error.to_string())],
+                        ),
+                    ));
                 }
             }
         }

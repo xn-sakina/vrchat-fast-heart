@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installClipboard } from "./clipboard.js";
 
-function clipboardFixture(macOS) {
+function clipboardFixture(macOS, signal) {
   const container = new EventTarget();
   const messages = [];
   const changes = [];
@@ -23,7 +23,7 @@ function clipboardFixture(macOS) {
     trigger: (_source, command, args) => changes.push({ command, args }),
   };
   const completeClipboard = installClipboard(container, view, model, {
-    macOS, maxBytes: 30, queueSize: 2,
+    macOS, maxBytes: 30, queueSize: 2, signal,
     send: (operation) => messages.push(JSON.parse(JSON.stringify(operation))),
   });
   return { container, messages, changes, completeClipboard };
@@ -63,4 +63,17 @@ test("clipboard DOM events use host text and cut waits for a successful write", 
   clipboardEvent("cut");
   completeClipboard(3, true);
   assert.deepEqual(changes.at(-1), { command: "cut", args: undefined });
+});
+
+test("closing the editor discards pending clipboard replies and removes its handlers", () => {
+  const controller = new AbortController();
+  const { container, messages, changes, completeClipboard } = clipboardFixture(false, controller.signal);
+  const paste = () => container.dispatchEvent(markTrusted(new Event("paste", { cancelable: true })));
+  assert.equal(paste(), false);
+  assert.deepEqual(messages, [{ type: "paste", id: 1 }]);
+  controller.abort();
+  completeClipboard(1, "stale paste");
+  assert.equal(paste(), true);
+  assert.deepEqual(changes, []);
+  assert.equal(messages.length, 1);
 });

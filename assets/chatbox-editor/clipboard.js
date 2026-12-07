@@ -1,9 +1,14 @@
 const commands = { c: "copy", x: "cut", v: "paste" };
 const physicalCommands = { KeyC: "copy", KeyX: "cut", KeyV: "paste" };
 
-export function installClipboard(container, view, model, { macOS, maxBytes, queueSize, send }) {
+export function installClipboard(container, view, model, { macOS, maxBytes, queueSize, send, signal }) {
   let nextId = 0;
   const pendingEdits = new Map();
+  const capture = { capture: true, signal };
+  signal?.addEventListener("abort", () => {
+    for (const pending of pendingEdits.values()) clearTimeout(pending.timer);
+    pendingEdits.clear();
+  }, { once: true });
 
   function request(type, complete, text) {
     if (pendingEdits.size >= queueSize) return;
@@ -86,14 +91,14 @@ export function installClipboard(container, view, model, { macOS, maxBytes, queu
     if (!command || (event.shiftKey && command !== "paste") || !clipboard(command)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-  }, true);
+  }, capture);
 
   for (const command of ["copy", "cut", "paste"]) {
     container.addEventListener(command, (event) => {
       if (!event.isTrusted || !clipboard(command)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-    }, true);
+    }, capture);
   }
 
   return function completeClipboard(id, result) {

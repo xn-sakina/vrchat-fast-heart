@@ -8,12 +8,13 @@ const wordEdges = { ArrowLeft: "WordLeft", ArrowRight: "WordRight" };
 const lineEdges = { ArrowLeft: "Home", ArrowRight: "End", ArrowUp: "Top", ArrowDown: "Bottom" };
 const pairWindow = 48;
 
-export function installNavigationInput(container, view) {
+export function installNavigationInput(container, view, signal) {
   const pressed = new Map();
   const pending = [];
   let lastKey;
   let lastRecovery;
   let uncancelable;
+  const capture = { capture: true, signal };
 
   function legacyMove(direction, { metaKey, altKey, shiftKey }) {
     const movement = metaKey ? lineEdges[direction] :
@@ -53,12 +54,12 @@ export function installNavigationInput(container, view) {
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!duplicate) legacyMove(direction, event);
-  }, true);
+  }, capture);
 
   container.addEventListener("keyup", (event) => {
     pressed.delete(standardArrows.has(event.code) ? event.code :
       standardArrows.has(event.key) ? event.key : directions.get(event.key));
-  }, true);
+  }, capture);
 
   function handleLegacyText(direction, event) {
     if (event.isComposing) return;
@@ -97,7 +98,7 @@ export function installNavigationInput(container, view) {
         start: target.selectionStart, end: target.selectionEnd, selection: target.selectionDirection,
       };
     }
-  }, true);
+  }, capture);
 
   container.addEventListener("input", (event) => {
     const previous = uncancelable;
@@ -107,12 +108,15 @@ export function installNavigationInput(container, view) {
     previous.target.value = previous.value;
     previous.target.setSelectionRange(previous.start, previous.end, previous.selection);
     handleLegacyText(previous.direction, event);
-  }, true);
+  }, capture);
 
-  container.addEventListener("focusout", () => {
+  function reset() {
     pressed.clear();
     for (const gesture of pending) clearTimeout(gesture.timer);
     pending.length = 0;
     lastKey = lastRecovery = uncancelable = undefined;
-  }, true);
+  }
+
+  container.addEventListener("focusout", reset, capture);
+  signal?.addEventListener("abort", reset, { once: true });
 }

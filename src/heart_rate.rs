@@ -124,10 +124,13 @@ mod tests {
     #[test]
     fn snapshot_history_is_bounded_and_resets_after_invalid_or_stale_samples() {
         let mut snapshot = HeartRateSnapshot::new(60);
-        for bpm in 61..=80 {
+        for bpm in 61..=10_080 {
             snapshot = HeartRateSnapshot::with_previous(bpm, Some(&snapshot));
         }
-        assert_eq!(snapshot.bpm_history(), (65..=80).collect::<Vec<_>>());
+        assert_eq!(
+            snapshot.bpm_history(),
+            (10_065..=10_080).collect::<Vec<_>>()
+        );
 
         let zero = HeartRateSnapshot::with_previous(0, Some(&snapshot));
         assert!(zero.bpm_history().is_empty());
