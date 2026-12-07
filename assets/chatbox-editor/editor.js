@@ -1,7 +1,7 @@
 import * as monaco from "monaco-editor";
 import { createHighlighterCore } from "@shikijs/core";
 import { createOnigurumaEngine } from "@shikijs/engine-oniguruma";
-import oniguruma from "@shikijs/engine-oniguruma/wasm-inlined";
+import onigurumaWasm from "oniguruma.wasm";
 import javascript from "@shikijs/langs/javascript";
 import githubDarkDimmed from "@shikijs/themes/github-dark-dimmed";
 import githubLight from "@shikijs/themes/github-light";
@@ -41,11 +41,11 @@ javascriptDefaults.setCompilerOptions({
 let session;
 let textMateReady = false;
 createHighlighterCore({
-  engine: createOnigurumaEngine(oniguruma),
+  engine: createOnigurumaEngine(onigurumaWasm.buffer),
   langs: [javascript],
   themes: [githubLight, githubDarkDimmed],
 }).then((highlighter) => {
-  shikiToMonaco(highlighter, monaco, { tokenizeTimeLimit: 20 });
+  shikiToMonaco(highlighter, monaco);
   textMateReady = true;
   if (session) editor.setTheme(session.theme());
 }).catch((error) => console.error("Could not load TextMate highlighting", error));
@@ -63,6 +63,13 @@ function openSession({ id, code, enabled, dark }) {
   const theme = () => textMateReady ? (dark ? "github-dark-dimmed" : "github-light") :
     (dark ? "vs-dark" : "vs");
   const model = editor.createModel(code, "javascript", Uri.parse("inmemory://chatbox/chatbox.js"));
+  // Keep Shiki's bracket colors, including those in JSDoc type expressions.
+  model.updateOptions({
+    bracketColorizationOptions: {
+      ...model.getOptions().bracketPairColorizationOptions,
+      enabled: false,
+    },
+  });
   // Reserve a digit of space before the widest line number at every file size.
   const lineNumberWidth = () => String(model.getLineCount()).length + 1;
   let lineNumbersMinChars = lineNumberWidth();

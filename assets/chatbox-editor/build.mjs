@@ -1,4 +1,5 @@
 import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { wasmBinaryPromise } from "@shikijs/engine-oniguruma/wasm-inlined";
 import { build } from "esbuild";
 
 const cargoOutput = process.argv[2];
@@ -18,6 +19,19 @@ const { metafile } = await build({
   logLimit: 8,
   metafile: true,
   plugins: [{
+    name: "oniguruma-wasm",
+    setup(build) {
+      // Decode the bundled WASM at build time for WebViews without Response.bytes.
+      build.onResolve({ filter: /^oniguruma\.wasm$/ }, () => ({
+        path: "oniguruma.wasm",
+        namespace: "shiki",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "shiki" }, async () => ({
+        contents: await wasmBinaryPromise,
+        loader: "binary",
+      }));
+    },
+  }, {
     name: "patched-monaco-sanitizer",
     setup(build) {
       // Monaco 0.58 bundles a copy separately from its npm dependency.
