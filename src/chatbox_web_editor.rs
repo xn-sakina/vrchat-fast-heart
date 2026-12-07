@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use anyhow::Result;
-use gpui::{App, AppContext as _, Entity, Focusable as _, Window};
+use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
 use tokio::sync::mpsc;
 use wry::{http::Response, WebViewBuilder};
@@ -32,6 +32,7 @@ const HTML: &str = r#"<!doctype html>
 
 pub(crate) struct WebCodeEditor {
     pub(crate) view: Entity<WebView>,
+    _clipboard_task: Task<()>,
     #[cfg(target_os = "macos")]
     _shortcuts: Option<macos::Shortcuts>,
 }
@@ -46,10 +47,7 @@ impl WebCodeEditor {
         let (ready, receive) = mpsc::channel(1);
         let color = gpui::Rgba::from(cx.theme().background);
         let channel = |value: f32| (value * 255.).round() as u8;
-        #[cfg(target_os = "macos")]
-        let clipboard = macos::Clipboard::default();
-        #[cfg(target_os = "macos")]
-        let clipboard_handler = clipboard.clone();
+        let (clipboard, mut clipboard_requests) = mpsc::unbounded_channel();
         let encoded = serde_json::json!({
             "code": source,
             "dark": cx.theme().is_dark(),
@@ -103,13 +101,13 @@ impl WebCodeEditor {
             .with_navigation_handler(|url| is_editor_url(&url))
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_ipc_handler(move |request| {
-                if request.body() == "ready" {
-                    let _ = ready.try_send(());
+                if !is_editor_url(&request.uri().to_string()) {
                     return;
                 }
-                #[cfg(target_os = "macos")]
-                if is_editor_url(&request.uri().to_string()) {
-                    clipboard_handler.handle(request.body());
+                if request.body() == "ready" {
+                    let _ = ready.try_send(());
+                } else if let Ok(request) = serde_json::from_str(request.body()) {
+                    let _ = clipboard.send(request);
                 }
             });
         #[cfg(target_os = "windows")]
@@ -119,13 +117,26 @@ impl WebCodeEditor {
         };
         let editor = builder.build_as_child(window)?;
         #[cfg(target_os = "macos")]
-        clipboard.attach(&editor);
-        #[cfg(target_os = "macos")]
         let shortcuts = macos::Shortcuts::new(&editor);
         let view = cx.new(|cx| WebView::new(editor, window, cx));
+        let weak_view = view.downgrade();
+        let clipboard_task = cx.spawn(async move |cx| {
+            while let Some(request) = clipboard_requests.recv().await {
+                let Ok(true) = cx.update(|cx| {
+                    let Some(view) = weak_view.upgrade() else {
+                        return false;
+                    };
+                    handle_clipboard(request, view.read(cx), cx);
+                    true
+                }) else {
+                    break;
+                };
+            }
+        });
         Ok((
             Self {
                 view,
+                _clipboard_task: clipboard_task,
                 #[cfg(target_os = "macos")]
                 _shortcuts: shortcuts,
             },
@@ -162,17 +173,12 @@ impl WebCodeEditor {
         Ok(receive)
     }
 
-    pub(crate) fn show_syntax_error(
-        &self,
-        diagnostic: &SyntaxDiagnostic,
-        focus: bool,
-        cx: &App,
-    ) -> Result<mpsc::Receiver<String>> {
+    pub(crate) fn show_syntax_error(&self, diagnostic: &SyntaxDiagnostic, cx: &App) -> Result<()> {
         let argument = serde_json::to_string(diagnostic)?;
-        self.evaluate(
-            &format!("window.chatboxEditor?.showSyntaxError({argument}, {focus})"),
-            cx,
-        )
+        self.view.read(cx).evaluate_script(&format!(
+            "window.chatboxEditor?.showSyntaxError({argument})"
+        ))?;
+        Ok(())
     }
 }
 
@@ -190,151 +196,120 @@ fn is_editor_url(url: &str) -> bool {
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ClipboardRequest {
+    Copy { text: String },
+    Cut { text: String, id: u32 },
+    Paste { id: u32 },
+}
+
+fn handle_clipboard(request: ClipboardRequest, view: &WebView, cx: &App) {
+    // IPC is restricted to the editor document. The OSC script executes in its own VM.
+    let (id, result) = match request {
+        ClipboardRequest::Copy { text } => {
+            if view.visible() {
+                write_clipboard(&text, cx);
+            }
+            return;
+        }
+        ClipboardRequest::Cut { text, id } => {
+            let written = view.visible() && write_clipboard(&text, cx);
+            (id, serde_json::json!(written))
+        }
+        ClipboardRequest::Paste { id } => {
+            let text = if view.visible() {
+                read_clipboard(cx)
+            } else {
+                None
+            };
+            (id, serde_json::json!(text))
+        }
+    };
+    let _ = view.evaluate_script(&format!(
+        "window.chatboxEditor?.completeClipboard({id}, {result})"
+    ));
+}
+
+#[cfg(target_os = "macos")]
+fn write_clipboard(text: &str, _: &App) -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard(_: &App) -> Option<String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    NSPasteboard::generalPasteboard()
+        .stringForType(unsafe { NSPasteboardTypeString })
+        .map(|text| text.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn write_clipboard(text: &str, _: &App) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+
+    let owner = unsafe { GetActiveWindow() };
+    if owner.0.is_null() {
+        return false;
+    }
+    let Ok(_clipboard) = clipboard_win::Clipboard::new_attempts_for(owner.0, 10) else {
+        return false;
+    };
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    clipboard_win::raw::set_string(&text).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn read_clipboard(_: &App) -> Option<String> {
+    clipboard_win::get_clipboard_string().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn write_clipboard(text: &str, cx: &App) -> bool {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_clipboard(cx: &App) -> Option<String> {
+    cx.read_from_clipboard()?.text()
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{cell::OnceCell, ptr, ptr::NonNull, rc::Rc};
+    use std::{ptr, ptr::NonNull};
 
     use block2::RcBlock;
     use objc2::{
         class, msg_send,
-        rc::{Retained, Weak},
+        rc::Retained,
         runtime::{AnyObject, Bool},
         MainThreadMarker,
     };
-    use objc2_app_kit::{
-        NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPasteboard,
-        NSPasteboardTypeString, NSView,
-    };
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSView};
     use objc2_foundation::{ns_string, NSString};
     use objc2_web_kit::WKWebView;
     use wry::WebViewExtMacOS as _;
 
-    #[derive(Default, Clone)]
-    pub(super) struct Clipboard(Rc<OnceCell<Weak<WKWebView>>>);
-
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "type", rename_all = "lowercase")]
-    enum ClipboardRequest {
-        Copy { text: String },
-        Cut { text: String, id: u32 },
-        Paste,
-    }
-
-    impl Clipboard {
-        pub(super) fn attach(&self, editor: &wry::WebView) {
-            let _ = self.0.set(Weak::new(&editor.webview()));
-        }
-
-        pub(super) fn handle(&self, message: &str) {
-            let Some(view) = self.0.get().and_then(Weak::load) else {
-                return;
-            };
-            if !has_keyboard_focus(&view) {
-                return;
-            }
-            let Ok(request) = serde_json::from_str(message) else {
-                return;
-            };
-            let board = NSPasteboard::generalPasteboard();
-            // The trusted editor document requests a transfer only in response
-            // to AppKit shortcuts. The sandboxed OSC script has no IPC access.
-            let format = unsafe { NSPasteboardTypeString };
-            match request {
-                ClipboardRequest::Copy { text } => {
-                    write_clipboard(&board, format, &text);
-                }
-                ClipboardRequest::Cut { text, id } => {
-                    let written = write_clipboard(&board, format, &text);
-                    evaluate(
-                        &view,
-                        &NSString::from_str(&format!(
-                            "window.chatboxEditor?.completeCut({id}, {written})"
-                        )),
-                    );
-                }
-                ClipboardRequest::Paste => {
-                    if let Some(text) = board.stringForType(format) {
-                        if let Ok(text) = serde_json::to_string(&text.to_string()) {
-                            evaluate(
-                                &view,
-                                &NSString::from_str(&format!(
-                                    "window.chatboxEditor?.pasteFromSystem({text})"
-                                )),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn write_clipboard(board: &NSPasteboard, format: &NSString, text: &str) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        board.clearContents();
-        board.setString_forType(&NSString::from_str(text), format)
-    }
-
     fn has_keyboard_focus(view: &WKWebView) -> bool {
+        let content: &NSView = view;
         !view.isHiddenOrHasHiddenAncestor()
             && view
                 .window()
                 .and_then(|window| window.firstResponder())
                 .and_then(|responder| responder.downcast::<NSView>().ok())
-                .is_some_and(|responder| responder.isDescendantOf(view))
+                .is_some_and(|responder| &*responder == content || responder.isDescendantOf(view))
     }
 
     fn evaluate(view: &WKWebView, script: &NSString) {
         // This is always called on the AppKit main thread.
         unsafe { view.evaluateJavaScript_completionHandler(script, None) };
-    }
-
-    fn normalized_arrow(event: &NSEvent, window_number: isize) -> Option<Retained<NSEvent>> {
-        // Carbon-era input sources can report arrow keystrokes as literal
-        // FS/GS/RS/US. WebKit treats that payload as text. When available, the
-        // original virtual key identifies the direction regardless of the IME.
-        let legacy = |value: &NSString| {
-            if value.length() != 1 {
-                return None;
-            }
-            let ch = value.characterAtIndex(0);
-            (0x1c..=0x1f).contains(&ch).then(|| usize::from(ch - 0x1c))
-        };
-        let index = event.characters().as_deref().and_then(legacy).or_else(|| {
-            event
-                .charactersIgnoringModifiers()
-                .as_deref()
-                .and_then(legacy)
-        })?;
-        let arrows = [
-            (123, ns_string!("\u{f702}")),
-            (124, ns_string!("\u{f703}")),
-            (126, ns_string!("\u{f700}")),
-            (125, ns_string!("\u{f701}")),
-        ];
-        let (key_code, character) = match arrows.iter().find(|(code, _)| *code == event.keyCode()) {
-            Some(&arrow) => arrow,
-            None if event
-                .modifierFlags()
-                .contains(NSEventModifierFlags::Control) =>
-            {
-                return None
-            }
-            None => arrows[index],
-        };
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            event.locationInWindow(),
-            event.modifierFlags() | NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad,
-            event.timestamp(),
-            window_number,
-            None,
-            character,
-            character,
-            event.isARepeat(),
-            key_code,
-        )
     }
 
     pub(super) struct Shortcuts(Retained<AnyObject>);
@@ -352,20 +327,9 @@ mod macos {
                     return event.as_ptr();
                 };
                 let app = NSApplication::sharedApplication(mtm);
-                let Some(window) = key
-                    .window(mtm)
-                    .or_else(|| app.keyWindow())
-                    .filter(|window| view.window().as_deref() == Some(window))
-                else {
+                let window = key.window(mtm).or_else(|| app.keyWindow());
+                if window.is_none() || window != view.window() {
                     return event.as_ptr();
-                };
-                if let Some(normalized) = normalized_arrow(key, window.windowNumber()) {
-                    // Dispatch the replacement once to the web view's existing
-                    // responder. Do not let the original insert its payload.
-                    if let Some(responder) = window.firstResponder() {
-                        responder.keyDown(&normalized);
-                        return ptr::null_mut();
-                    }
                 }
                 let modifiers = key.modifierFlags();
                 if !modifiers.contains(NSEventModifierFlags::Command)

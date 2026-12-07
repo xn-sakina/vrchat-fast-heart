@@ -14,6 +14,7 @@ fn build_chatbox_editor() {
     let editor = std::path::Path::new("assets/chatbox-editor");
     for input in [
         "editor.js",
+        "clipboard.js",
         "github-theme.js",
         "macos-input.js",
         "build.mjs",

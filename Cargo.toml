@@ -51,7 +51,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKWebView", "block2"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_System_Power"] }
+clipboard-win = "5.4"
+windows = { version = "0.58", features = ["Win32_System_Power", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [build-dependencies]
 embed-resource = "3.0"

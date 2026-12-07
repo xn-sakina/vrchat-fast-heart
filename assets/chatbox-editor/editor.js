@@ -1,12 +1,14 @@
 import { editor, languages, MarkerSeverity, Range, Uri } from "monaco-editor";
-import { javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
+import { getJavaScriptWorker, javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
 import { language } from "monaco-editor/languages/definitions/javascript/javascript.js";
+import { installClipboard } from "./clipboard.js";
 import { defineGitHubThemes } from "./github-theme.js";
 import { installMacInput } from "./macos-input.js";
 
 const { code, dark, enabled, macOS } = JSON.parse(document.querySelector("#settings").textContent);
 const container = document.querySelector("#editor");
-const diagnostics = "chatbox-syntax";
+const liveDiagnostics = "chatbox-live-syntax";
+const saveDiagnostics = "chatbox-save-syntax";
 const workerUrls = new Map();
 
 window.MonacoEnvironment = {
@@ -25,8 +27,8 @@ window.MonacoEnvironment = {
   },
 };
 
-// QuickJS validates the stored script on open and the draft on save.
-// Monaco's language service remains available for completions and navigation.
+// Use the language service directly for a shorter, versioned syntax check.
+// QuickJS separately validates the whole script when the user saves.
 javascriptDefaults.setModeConfiguration({
   ...javascriptDefaults.modeConfiguration,
   diagnostics: false,
@@ -35,6 +37,9 @@ languages.setMonarchTokensProvider("javascript", language);
 defineGitHubThemes();
 
 const model = editor.createModel(code, "javascript", Uri.file("/chatbox.js"));
+// Reserve a digit of space before the widest line number at every file size.
+const lineNumberWidth = () => String(model.getLineCount()).length + 1;
+let lineNumbersMinChars = lineNumberWidth();
 const view = editor.create(container, {
   model,
   theme: dark ? "github-dark-dimmed" : "github-light",
@@ -43,7 +48,7 @@ const view = editor.create(container, {
   renderValidationDecorations: "on",
   editContext: false,
   wordWrap: "off",
-  lineNumbersMinChars: 2,
+  lineNumbersMinChars,
   lineDecorationsWidth: 6,
   minimap: { enabled: false },
   stickyScroll: { enabled: false },
@@ -56,33 +61,63 @@ const view = editor.create(container, {
   find: { globalFindClipboard: false },
 });
 
-const macInput = macOS && installMacInput(container, view, model);
+const codeHasFocus = () => view.hasTextFocus() ||
+  !!container.querySelector("textarea.inputarea:focus");
+const clipboard = installClipboard(container, view, model, codeHasFocus, macOS);
+if (macOS) installMacInput(container, view, codeHasFocus);
+
+let diagnosticTimer;
+function scheduleSyntaxCheck() {
+  clearTimeout(diagnosticTimer);
+  diagnosticTimer = setTimeout(async () => {
+    const version = model.getVersionId();
+    try {
+      const getWorker = await getJavaScriptWorker();
+      const worker = await getWorker(model.uri);
+      const problems = await worker.getSyntacticDiagnostics(model.uri.toString());
+      if (model.getVersionId() !== version) return;
+
+      const markers = problems.map(({ start = 0, length = 0, messageText }) => ({
+        ...Range.fromPositions(model.getPositionAt(start), model.getPositionAt(start + length)),
+        message: syntaxMessage(messageText),
+        severity: MarkerSeverity.Error,
+      }));
+      editor.setModelMarkers(model, liveDiagnostics, markers);
+    } catch (error) {
+      console.error("Could not check JavaScript syntax", error);
+    }
+  }, 120);
+}
+
+function syntaxMessage(message) {
+  if (typeof message === "string") return message;
+  return [message.messageText, ...(message.next ?? []).map(syntaxMessage)].join("\n");
+}
 
 let pendingReveal;
-let diagnosedValue;
 function revealDiagnostic() {
   if (!pendingReveal || view.getLayoutInfo().height === 0) return;
-  const { range, focus } = pendingReveal;
+  const range = pendingReveal;
   pendingReveal = undefined;
-  if (focus) {
-    view.setPosition(range.getStartPosition());
-    view.revealRangeInCenter(range);
-    view.focus();
-  } else {
-    view.revealRangeInCenterIfOutsideViewport(range);
-  }
+  view.setPosition(range.getStartPosition());
+  view.revealRangeInCenter(range);
+  view.focus();
 }
 
 view.onDidLayoutChange(revealDiagnostic);
 model.onDidChangeContent(() => {
-  if (diagnosedValue === undefined || model.getValue() === diagnosedValue) return;
-  diagnosedValue = undefined;
+  const width = lineNumberWidth();
+  if (lineNumbersMinChars !== width) {
+    lineNumbersMinChars = width;
+    view.updateOptions({ lineNumbersMinChars });
+  }
   pendingReveal = undefined;
-  editor.setModelMarkers(model, diagnostics, []);
+  editor.setModelMarkers(model, saveDiagnostics, []);
+  scheduleSyntaxCheck();
 });
 
 window.chatboxEditor = {
-  ...macInput,
+  ...clipboard,
   read() {
     return model.getValue();
   },
@@ -95,7 +130,7 @@ window.chatboxEditor = {
   setEnabled(value) {
     view.updateOptions({ readOnly: !value });
   },
-  showSyntaxError({ line, column, message }, focus) {
+  showSyntaxError({ line, column, message }) {
     // The QuickJS wrapper can report EOF on a line past the end of the script.
     let lineNumber = Math.min(line, model.getLineCount());
     while (lineNumber > 1 && !model.getLineContent(lineNumber).trim()) lineNumber--;
@@ -113,12 +148,11 @@ window.chatboxEditor = {
       lineNumber,
       word?.endColumn ?? endColumn,
     );
-    diagnosedValue = model.getValue();
-    editor.setModelMarkers(model, diagnostics, [{ ...range, message, severity: MarkerSeverity.Error }]);
-    pendingReveal = { range, focus };
+    editor.setModelMarkers(model, saveDiagnostics, [{ ...range, message, severity: MarkerSeverity.Error }]);
+    pendingReveal = range;
     revealDiagnostic();
-    return true;
   },
 };
 
+scheduleSyntaxCheck();
 window.ipc?.postMessage("ready");

@@ -6,9 +6,8 @@ function inputFixture() {
   const area = new EventTarget();
   const commands = [];
   installMacInput(area, {
-    hasTextFocus: () => true,
     trigger: (_source, command) => commands.push(command),
-  });
+  }, () => true);
   const send = (type, values, cancelable = true) => {
     const event = Object.assign(new Event(type, { cancelable }), values);
     return area.dispatchEvent(event);
@@ -52,4 +51,15 @@ test("a noncancelable IME input cannot leak a separator into Monaco", () => {
   assert.equal(area.selectionStart, 1);
   assert.equal(receivedByMonaco, false);
   assert.deepEqual(commands, []);
+});
+
+test("legacy input following a handled arrow keydown does not move the cursor again", () => {
+  const { commands, send } = inputFixture();
+  assert.equal(send("keydown", { key: "ArrowLeft", code: "ArrowLeft" }), true);
+  assert.equal(send("beforeinput", { inputType: "insertText", data: "\x1c" }), false);
+  assert.equal(send("keydown", { key: "\x1d", code: "ArrowRight" }), false);
+  assert.equal(send("beforeinput", { inputType: "insertText", data: "\x1d" }), false);
+  send("keyup", { key: "ArrowRight" });
+  assert.equal(send("beforeinput", { inputType: "insertText", data: "\x1d" }), false);
+  assert.deepEqual(commands, ["cursorRight", "cursorRight"]);
 });

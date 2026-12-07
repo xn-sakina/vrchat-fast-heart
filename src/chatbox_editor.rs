@@ -145,33 +145,13 @@ impl ChatboxDraft {
             };
         cx.notify();
         let timeout = cx.background_executor().timer(Duration::from_secs(5));
-        let source = self.settings.code.clone();
-        let diagnostic = cx.background_executor().spawn(async move {
-            Script::validate(&source)
-                .err()
-                .map(|error| SyntaxDiagnostic::from_error(&error))
-        });
         self.editor_task = Some(cx.spawn_in(window, async move |draft, cx| {
             let receive = ready.recv();
             pin_mut!(receive);
-            let mut ready = matches!(
+            let ready = matches!(
                 futures::future::select(receive, timeout).await,
                 Either::Left((Some(()), _))
             );
-            let diagnostic = if ready { diagnostic.await } else { None };
-            if let Some(diagnostic) = &diagnostic {
-                ready = match cx.update(|_, cx| editor.show_syntax_error(diagnostic, false, cx)) {
-                    Ok(Ok(mut response)) => {
-                        let timer = cx.background_executor().timer(Duration::from_secs(2));
-                        let receive = Box::pin(response.recv());
-                        matches!(
-                            futures::future::select(receive, timer).await,
-                            Either::Left((Some(response), _)) if response == "true"
-                        )
-                    }
-                    _ => false,
-                };
-            }
             let _ = cx.update(|window, cx| {
                 let _ = draft.update(cx, |draft, cx| {
                     if ready {
@@ -623,7 +603,7 @@ fn save_draft(
                             editor.set_enabled(draft.settings.enabled, cx);
                             if let SaveCodeError::Syntax(diagnostic) = &error {
                                 editor.focus(window, cx);
-                                let _ = editor.show_syntax_error(diagnostic, true, cx);
+                                let _ = editor.show_syntax_error(diagnostic, cx);
                             }
                         }
                         cx.notify();
