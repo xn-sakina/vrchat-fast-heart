@@ -8,8 +8,7 @@
 <!-- - bpm memory问题 -->
 <!-- - j run问题 -->
 <!-- - go on -->
-
-- 修复preview居中问题
-- preview数值改为67
+<!-- - 看看为啥output体积大了一倍？ -->
+<!-- - 修复preview居中问题 -->
+<!-- - preview数值改为67 -->
 - 新增一个高级osc模式
-- 看看为啥output体积大了一倍？

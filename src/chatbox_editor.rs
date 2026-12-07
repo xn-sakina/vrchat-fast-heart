@@ -38,7 +38,7 @@ const TEXT_EDITOR_HEIGHT: f32 = 121.;
 const CODE_EDITOR_HEIGHT: f32 = 245.;
 const EDITOR_STATUS_HEIGHT: f32 = 20.;
 const EDITOR_STATUS_GAP: f32 = 4.;
-const PREVIEW_BPM: NonZeroU16 = NonZeroU16::new(72).unwrap();
+const PREVIEW_BPM: NonZeroU16 = NonZeroU16::new(67).unwrap();
 const MODE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
 pub fn prepare_highlighting() {
@@ -845,7 +845,13 @@ fn render_template_preview(
                             text.text_color(theme.muted_foreground)
                                 .child(i18n::t(language, keys::CHATBOX_PREVIEW_EMPTY))
                         })
-                        .when(!empty, |text| text.child(preview.clone()))
+                        .when(!empty, |text| {
+                            // Center the lines within the text's own width.
+                            text.v_flex()
+                                .items_start()
+                                .text_center()
+                                .child(preview.clone())
+                        })
                         .scrollable(ScrollbarAxis::Vertical),
                 ),
         )
