@@ -117,8 +117,8 @@ pub mod keys {
     pub const CHATBOX_DESCRIPTION: &str = "chatbox.description";
     pub const CHATBOX_ENABLE: &str = "chatbox.enable";
     pub const CHATBOX_TEXT: &str = "chatbox.text";
+    pub const CHATBOX_TEXT_MODE: &str = "chatbox.text_mode";
     pub const CHATBOX_CODE_MODE: &str = "chatbox.code_mode";
-    pub const CHATBOX_CODE: &str = "chatbox.code";
     pub const CHATBOX_CODE_EMPTY: &str = "chatbox.code_empty";
     pub const CHATBOX_CODE_READ_FAILED: &str = "chatbox.code_read_failed";
     pub const CHATBOX_CODE_LOAD_FAILED: &str = "chatbox.code_load_failed";
@@ -396,8 +396,8 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_DESCRIPTION => Some("When enabled, this text is sent to in-game chat while reporting heart rate."),
         keys::CHATBOX_ENABLE => Some("Send chat text"),
         keys::CHATBOX_TEXT => Some("Chat text"),
-        keys::CHATBOX_CODE_MODE => Some("Run code"),
-        keys::CHATBOX_CODE => Some("JavaScript"),
+        keys::CHATBOX_TEXT_MODE => Some("Text mode"),
+        keys::CHATBOX_CODE_MODE => Some("Code mode"),
         keys::CHATBOX_CODE_EMPTY => Some("Enter JavaScript before saving."),
         keys::CHATBOX_CODE_READ_FAILED => Some("Could not read the editor. Try saving again."),
         keys::CHATBOX_CODE_LOAD_FAILED => Some("Could not load the JavaScript editor."),
@@ -649,8 +649,8 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_DESCRIPTION => Some("启用后，在上报心率时，会同步将如下文本发送到游戏内聊天消息。"),
         keys::CHATBOX_ENABLE => Some("启用聊天文本发送"),
         keys::CHATBOX_TEXT => Some("聊天文本"),
-        keys::CHATBOX_CODE_MODE => Some("运行代码模式"),
-        keys::CHATBOX_CODE => Some("JavaScript"),
+        keys::CHATBOX_TEXT_MODE => Some("文本模式"),
+        keys::CHATBOX_CODE_MODE => Some("代码模式"),
         keys::CHATBOX_CODE_EMPTY => Some("请输入 JavaScript 代码。"),
         keys::CHATBOX_CODE_READ_FAILED => Some("暂时无法读取编辑器，请再次保存。"),
         keys::CHATBOX_CODE_LOAD_FAILED => Some("无法加载 JavaScript 编辑器。"),

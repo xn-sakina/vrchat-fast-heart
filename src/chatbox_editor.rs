@@ -1,11 +1,15 @@
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures::{future::Either, pin_mut};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window,
+    div, ease_in_out, px, App, AppContext as _, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -25,9 +29,14 @@ use crate::chatbox::{
 use crate::chatbox_script::{Script, SyntaxDiagnostic};
 use crate::chatbox_web_editor::{WebCodeEditor, WebEditorSession};
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
-use crate::i18n::{self, keys};
+use crate::i18n::{self, keys, Language};
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
+const TEXT_EDITOR_HEIGHT: f32 = 121.;
+const CODE_EDITOR_HEIGHT: f32 = 245.;
+const EDITOR_STATUS_HEIGHT: f32 = 20.;
+const EDITOR_STATUS_GAP: f32 = 4.;
+const MODE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
 pub fn prepare_highlighting() {
     LanguageRegistry::singleton().register(
@@ -79,6 +88,7 @@ impl EditorState {
 
 struct ChatboxDraft {
     settings: ChatboxSettings,
+    mode_transition: Option<(Instant, f32)>,
     template_length: usize,
     unknown_variable: bool,
     syntax: ChatboxSyntax,
@@ -124,6 +134,7 @@ impl ChatboxDraft {
             unknown_variable: syntax.has_unknown_variable(&settings.template),
             syntax,
             settings,
+            mode_transition: None,
             template_length,
             code_editor: EditorState::Idle,
             editor_task: None,
@@ -132,6 +143,24 @@ impl ChatboxDraft {
             code_feedback: None,
             _input_changes: template_changes,
         }
+    }
+
+    fn set_code_mode(&mut self, code_mode: bool) {
+        let now = Instant::now();
+        self.mode_transition = Some((now, self.mode_position(now).0));
+        self.settings.code_mode = code_mode;
+    }
+
+    fn mode_position(&self, now: Instant) -> (f32, bool) {
+        let target = if self.settings.code_mode { 1. } else { 0. };
+        if let Some((started, from)) = self.mode_transition {
+            let elapsed = now - started;
+            if elapsed < MODE_TRANSITION_DURATION {
+                let progress = elapsed.as_secs_f32() / MODE_TRANSITION_DURATION.as_secs_f32();
+                return (from + (target - from) * ease_in_out(progress), true);
+            }
+        }
+        (target, false)
     }
 
     fn load_code_editor(
@@ -308,7 +337,7 @@ impl FastHeartApp {
         let close_draft = draft.clone();
         let open_draft = draft.downgrade();
         let open_app = app.downgrade();
-        window.open_modal(cx, move |modal, _, cx| {
+        window.open_modal(cx, move |modal, window, cx| {
             let current = draft.read(cx);
             let enabled = current.settings.enabled;
             let code_mode = current.settings.code_mode;
@@ -344,12 +373,100 @@ impl FastHeartApp {
             let switch_focus_handle = switch_focus.clone();
             let mode_draft = draft.clone();
             let mode_app = app.clone();
+            let mode_input = input.clone();
             let retry_draft = draft.clone();
             let retry_app = app.clone();
             let footer_app = app.clone();
             let footer_draft = draft.clone();
             let close_app = app.clone();
             let close_draft = close_draft.clone();
+
+            let editor = div()
+                .w_full()
+                .h(px(if code_mode {
+                    CODE_EDITOR_HEIGHT
+                } else {
+                    TEXT_EDITOR_HEIGHT
+                }))
+                .flex_none()
+                .font_family(OSC_EDITOR_FONT)
+                .text_sm()
+                .line_height(px(19.))
+                .relative()
+                .when_some(web_view, |element, view| {
+                    element.border_1().border_color(theme.border).child(view)
+                })
+                .when(editor_loading, |element| {
+                    element
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .opacity(0.55)
+                                .child(Indicator::new().icon(IconName::LoaderCircle)),
+                        )
+                })
+                .when(editor_failed, |element| {
+                    element
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(i18n::t(language, keys::CHATBOX_CODE_LOAD_FAILED))
+                                .child(
+                                    Button::new("retry-chatbox-editor")
+                                        .label(i18n::t(language, keys::CHATBOX_CODE_RETRY))
+                                        .on_click(move |_, window, cx| {
+                                            retry_draft.update(cx, |draft, cx| {
+                                                draft.load_code_editor(&retry_app, window, cx)
+                                            });
+                                        }),
+                                ),
+                        )
+                })
+                .when(!code_mode, |element| {
+                    element.child(
+                        osc_editor(&input)
+                            .line_height(px(19.))
+                            .disabled(!enabled || saving_code)
+                            .tab_index(if enabled && !saving_code { 0 } else { -1 }),
+                    )
+                })
+                .when(!enabled && !code_mode, |div| {
+                    div.child(
+                        gpui::div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .cursor_not_allowed(),
+                    )
+                });
+            let status = h_flex()
+                .h(px(EDITOR_STATUS_HEIGHT))
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_sm()
+                .child(div().flex_1().when_some(message, |div, (key, color)| {
+                    div.text_color(color).child(i18n::t(language, key))
+                }))
+                .when(!code_mode, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{length}/{MAX_LENGTH}")),
+                    )
+                });
 
             style_osc_modal(modal)
                 .title(i18n::t(language, keys::CHATBOX_TITLE).to_owned())
@@ -410,147 +527,49 @@ impl FastHeartApp {
                                         .items_center()
                                         .justify_between()
                                         .child(field_label(
-                                            i18n::t(
-                                                language,
-                                                if code_mode {
-                                                    keys::CHATBOX_CODE
-                                                } else {
-                                                    keys::CHATBOX_TEXT
-                                                },
-                                            ),
+                                            i18n::t(language, keys::CHATBOX_TEXT),
                                             cx,
                                         ))
-                                        .child(
-                                            Switch::new("chatbox-code-mode")
-                                                .checked(code_mode)
-                                                .label(i18n::t(language, keys::CHATBOX_CODE_MODE))
-                                                .disabled(!enabled)
-                                                .on_click(move |checked, window, cx| {
-                                                    mode_draft.update(cx, |draft, cx| {
-                                                        if draft.saving_code {
-                                                            return;
-                                                        }
-                                                        draft.settings.code_mode = *checked;
-                                                        if *checked {
-                                                            if draft.code_editor.ready().is_some() {
-                                                                draft.show_code_editor(window, cx);
-                                                            } else {
-                                                                draft.load_code_editor(
-                                                                    &mode_app, window, cx,
-                                                                );
-                                                            }
-                                                        } else {
-                                                            draft.hide_code_editor(cx);
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(if code_mode { 245. } else { 121. }))
-                                        .flex_none()
-                                        .font_family(OSC_EDITOR_FONT)
-                                        .text_sm()
-                                        .line_height(px(19.))
-                                        .relative()
-                                        .when_some(web_view, |element, view| {
-                                            element
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .child(view)
-                                        })
-                                        .when(editor_loading, |element| {
-                                            element
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(div().opacity(0.55).child(
-                                                    Indicator::new().icon(IconName::LoaderCircle),
-                                                ))
-                                        })
-                                        .when(editor_failed, |element| {
-                                            element
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    v_flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(i18n::t(
-                                                            language,
-                                                            keys::CHATBOX_CODE_LOAD_FAILED,
-                                                        ))
-                                                        .child(
-                                                            Button::new("retry-chatbox-editor")
-                                                                .label(i18n::t(
-                                                                    language,
-                                                                    keys::CHATBOX_CODE_RETRY,
-                                                                ))
-                                                                .on_click(move |_, window, cx| {
-                                                                    retry_draft.update(
-                                                                        cx,
-                                                                        |draft, cx| {
-                                                                            draft.load_code_editor(
-                                                                                &retry_app, window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                }),
-                                                        ),
-                                                )
-                                        })
-                                        .when(!code_mode, |element| {
-                                            element.child(
-                                                osc_editor(&input)
-                                                    .line_height(px(19.))
-                                                    .disabled(!enabled || saving_code)
-                                                    .tab_index(if enabled && !saving_code {
-                                                        0
+                                        .child(render_mode_picker(
+                                            current,
+                                            language,
+                                            window,
+                                            cx,
+                                            move |code_mode, window, cx| {
+                                                mode_draft.update(cx, |draft, cx| {
+                                                    if draft.saving_code
+                                                        || !draft.settings.enabled
+                                                        || draft.settings.code_mode == code_mode
+                                                    {
+                                                        return;
+                                                    }
+                                                    draft.set_code_mode(code_mode);
+                                                    if !code_mode {
+                                                        draft.hide_code_editor(cx);
+                                                        mode_input.focus_handle(cx).focus(window);
+                                                    } else if draft.code_editor.ready().is_some() {
+                                                        draft.show_code_editor(window, cx);
                                                     } else {
-                                                        -1
-                                                    }),
-                                            )
-                                        })
-                                        .when(!enabled && !code_mode, |div| {
-                                            div.child(
-                                                gpui::div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .occlude()
-                                                    .cursor_not_allowed(),
-                                            )
-                                        }),
+                                                        draft.load_code_editor(
+                                                            &mode_app, window, cx,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
                                 )
                                 .child(
-                                    h_flex()
-                                        .h(px(20.))
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(div().flex_1().when_some(
-                                            message,
-                                            |div, (key, color)| {
-                                                div.text_color(color).child(i18n::t(language, key))
-                                            },
-                                        ))
-                                        .when(!code_mode, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!("{length}/{MAX_LENGTH}")),
-                                            )
-                                        }),
+                                    // Reserve room for code while keeping the text input and its counter compact.
+                                    v_flex()
+                                        .w_full()
+                                        .flex_none()
+                                        .h(px(CODE_EDITOR_HEIGHT
+                                            + EDITOR_STATUS_GAP
+                                            + EDITOR_STATUS_HEIGHT))
+                                        .gap(px(EDITOR_STATUS_GAP))
+                                        .child(editor)
+                                        .child(status),
                                 )
                                 .when_some(runtime_error, |field, error| {
                                     field.child(
@@ -713,7 +732,7 @@ fn save_draft(
                         SaveCodeError::Syntax(_) => keys::CHATBOX_CODE_SYNTAX_ERROR,
                     });
                     if matches!(&error, SaveCodeError::Syntax(_)) && !draft.settings.code_mode {
-                        draft.settings.code_mode = true;
+                        draft.set_code_mode(true);
                         draft.show_code_editor(window, cx);
                     }
                     if let Some(editor) = draft.code_editor.ready() {
@@ -780,6 +799,84 @@ fn field_label(label: &str, cx: &App) -> gpui::Div {
         .font_semibold()
         .text_color(cx.theme().foreground)
         .child(label.to_owned())
+}
+
+fn render_mode_picker(
+    draft: &ChatboxDraft,
+    language: Language,
+    window: &Window,
+    cx: &App,
+    select: impl Fn(bool, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let (position, animating) = draft.mode_position(Instant::now());
+    if animating {
+        window.request_animation_frame();
+    }
+
+    let disabled = !draft.settings.enabled || draft.saving_code;
+    let theme = cx.theme();
+    let foreground = theme.foreground;
+    let ring = theme.ring;
+    let segment_width = px(94.);
+    let segment_height = px(26.);
+    let inset = px(3.);
+    let gap = px(2.);
+    let radius = theme.radius;
+
+    h_flex()
+        .id("chatbox-mode-picker")
+        .relative()
+        .flex_none()
+        .gap(gap)
+        .p(inset)
+        .rounded(radius)
+        .bg(theme.tab_bar_segmented)
+        .when(disabled, |picker| picker.opacity(0.65))
+        .child(
+            div()
+                .absolute()
+                .top(inset)
+                .left(inset + (segment_width + gap) * position)
+                .w(segment_width)
+                .h(segment_height)
+                .rounded(radius - px(1.))
+                .bg(theme.background)
+                .shadow_xs(),
+        )
+        .children(
+            [
+                (false, keys::CHATBOX_TEXT_MODE),
+                (true, keys::CHATBOX_CODE_MODE),
+            ]
+            .map(|(code_mode, label)| {
+                let select = select.clone();
+                h_flex()
+                    .id(label)
+                    .flex_none()
+                    .w(segment_width)
+                    .h(segment_height)
+                    .justify_center()
+                    .rounded(radius - px(1.))
+                    .border_1()
+                    .border_color(theme.transparent)
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(if code_mode == draft.settings.code_mode {
+                        foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(i18n::t(language, label))
+                    .when(!disabled, |segment| {
+                        segment
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .hover(move |style| style.text_color(foreground))
+                            .focus(move |style| style.border_color(ring))
+                            .on_click(move |_, window, cx| select(code_mode, window, cx))
+                    })
+            }),
+        )
 }
 
 fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut App) {
