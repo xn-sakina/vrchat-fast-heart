@@ -75,7 +75,7 @@ impl ChatboxSettings {
     }
 }
 
-fn default_code() -> String {
+pub(crate) fn default_code() -> String {
     include_str!("chatbox_default.js").to_owned()
 }
 

@@ -13,7 +13,7 @@ const { metafile, outputFiles } = await build({
   },
   bundle: true,
   format: "iife",
-  loader: { ".ttf": "dataurl" },
+  loader: { ".ttf": "dataurl", ".d.ts": "text" },
   minify: true,
   target: ["safari14", "chrome100"],
   supported: { destructuring: true },

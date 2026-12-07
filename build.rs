@@ -16,6 +16,7 @@ fn build_chatbox_editor() {
         "editor.js",
         "clipboard.js",
         "navigation-input.js",
+        "osc-api.d.ts",
         "build.mjs",
         "package.json",
         "package-lock.json",

@@ -706,16 +706,10 @@ fn save_draft(
                     .code
                     .ok_or(SaveCodeError::Message(keys::CHATBOX_CODE_READ_FAILED))?;
             }
-            if !settings.code_mode && settings.code == saved_code {
+            let Some(code) = code_to_validate(&mut settings, &saved_code)? else {
                 return Ok(None);
-            }
-            if settings.code_mode && settings.code.trim().is_empty() {
-                return Err(SaveCodeError::Message(keys::CHATBOX_CODE_EMPTY));
-            }
-            if settings.code.len() > MAX_CODE_BYTES {
-                return Err(SaveCodeError::Message(keys::CHATBOX_CODE_TOO_LONG));
-            }
-            let code = settings.code.clone();
+            };
+            let code = code.to_owned();
             cx.background_executor()
                 .spawn(async move {
                     let _slot = validation_slot.lock().await;
@@ -772,6 +766,26 @@ struct SourceReply {
 enum SaveCodeError {
     Message(&'static str),
     Syntax(SyntaxDiagnostic),
+}
+
+fn code_to_validate<'a>(
+    settings: &'a mut ChatboxSettings,
+    saved_code: &str,
+) -> Result<Option<&'a str>, SaveCodeError> {
+    if settings.code.trim().is_empty() {
+        if settings.code_mode {
+            return Err(SaveCodeError::Message(keys::CHATBOX_CODE_EMPTY));
+        }
+        settings.code = chatbox::default_code();
+        return Ok(None);
+    }
+    if !settings.code_mode && settings.code == saved_code {
+        return Ok(None);
+    }
+    if settings.code.len() > MAX_CODE_BYTES {
+        return Err(SaveCodeError::Message(keys::CHATBOX_CODE_TOO_LONG));
+    }
+    Ok(Some(&settings.code))
 }
 
 fn commit_draft(
@@ -962,9 +976,35 @@ fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut 
 
 #[cfg(test)]
 mod tests {
+    use super::{code_to_validate, keys, ChatboxSettings, SaveCodeError};
     use crate::chatbox::{HIGHLIGHT_QUERY, SUPPORTED_STYLE, UNKNOWN_STYLE};
     use gpui_component::highlighter::HighlightTheme;
     use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+
+    #[test]
+    fn empty_code_resets_to_default_only_when_saving_text_mode() {
+        let saved = "function main(ctx) { ctx.send_osc({ path: '/pulse', params: [] }); }";
+        let mut settings = ChatboxSettings::default();
+        for empty in ["", " \t\n"] {
+            settings.code = empty.into();
+            settings.code_mode = true;
+            assert!(matches!(
+                code_to_validate(&mut settings, saved),
+                Err(SaveCodeError::Message(keys::CHATBOX_CODE_EMPTY))
+            ));
+            assert_eq!(settings.code, empty);
+            settings.code_mode = false;
+            assert!(matches!(code_to_validate(&mut settings, saved), Ok(None)));
+            assert_eq!(settings.code, crate::chatbox::default_code());
+        }
+        settings.code = saved.into();
+        assert!(matches!(code_to_validate(&mut settings, saved), Ok(None)));
+        assert_eq!(settings.code, saved);
+        assert!(matches!(
+            code_to_validate(&mut settings, "function main() {}"),
+            Ok(Some(code)) if code == saved
+        ));
+    }
 
     #[test]
     fn colors_only_unescaped_placeholders() {

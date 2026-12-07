@@ -9,6 +9,7 @@ import { shikiToMonaco } from "@shikijs/monaco";
 import { getJavaScriptWorker, javascriptDefaults } from "monaco-editor/language/typescript/monaco.contribution.js";
 import { installClipboard } from "./clipboard.js";
 import { installNavigationInput } from "./navigation-input.js";
+import oscApi from "./osc-api.d.ts";
 
 const { editor, MarkerSeverity, Range, Uri } = monaco;
 const { macOS, ipcToken, maxCodeBytes, maxClipboardBytes, clipboardQueueSize } =
@@ -38,6 +39,7 @@ javascriptDefaults.setCompilerOptions({
   ...javascriptDefaults.getCompilerOptions(),
   checkJs: true,
 });
+javascriptDefaults.addExtraLib(oscApi, "inmemory://chatbox/osc-api.d.ts");
 let session;
 let textMateReady = false;
 createHighlighterCore({
