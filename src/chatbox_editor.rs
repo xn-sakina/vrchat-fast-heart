@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU16,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -8,7 +9,7 @@ use futures::{future::Either, pin_mut};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_in_out, px, App, AppContext as _, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
 };
 use gpui_component::{
@@ -17,6 +18,7 @@ use gpui_component::{
     highlighter::{LanguageConfig, LanguageRegistry},
     indicator::Indicator,
     input::{InputEvent, InputState},
+    scroll::ScrollbarAxis,
     switch::Switch,
     v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, Icon, IconName, Sizable as _,
     StyledExt as _,
@@ -24,7 +26,7 @@ use gpui_component::{
 
 use crate::app::FastHeartApp;
 use crate::chatbox::{
-    self, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
+    self, ChatTemplate, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
 };
 use crate::chatbox_script::{Script, SyntaxDiagnostic};
 use crate::chatbox_web_editor::{WebCodeEditor, WebEditorSession};
@@ -36,6 +38,7 @@ const TEXT_EDITOR_HEIGHT: f32 = 121.;
 const CODE_EDITOR_HEIGHT: f32 = 245.;
 const EDITOR_STATUS_HEIGHT: f32 = 20.;
 const EDITOR_STATUS_GAP: f32 = 4.;
+const PREVIEW_BPM: NonZeroU16 = NonZeroU16::new(72).unwrap();
 const MODE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
 pub fn prepare_highlighting() {
@@ -90,6 +93,7 @@ struct ChatboxDraft {
     settings: ChatboxSettings,
     mode_transition: Option<(Instant, f32)>,
     template_length: usize,
+    template_preview: SharedString,
     unknown_variable: bool,
     syntax: ChatboxSyntax,
     code_editor: EditorState,
@@ -125,6 +129,7 @@ impl ChatboxDraft {
                 }
                 draft.unknown_variable = draft.syntax.has_unknown_variable(&source);
                 draft.template_length = length;
+                draft.template_preview = preview_text(&source);
                 draft.settings.template = source.to_string();
                 cx.notify();
             });
@@ -132,6 +137,7 @@ impl ChatboxDraft {
         let mut syntax = ChatboxSyntax::new();
         Self {
             unknown_variable: syntax.has_unknown_variable(&settings.template),
+            template_preview: preview_text(&settings.template),
             syntax,
             settings,
             mode_transition: None,
@@ -560,7 +566,7 @@ impl FastHeartApp {
                                         )),
                                 )
                                 .child(
-                                    // Reserve room for code while keeping the text input and its counter compact.
+                                    // Text mode uses the rest of the fixed editor area for the preview.
                                     v_flex()
                                         .w_full()
                                         .flex_none()
@@ -569,7 +575,14 @@ impl FastHeartApp {
                                             + EDITOR_STATUS_HEIGHT))
                                         .gap(px(EDITOR_STATUS_GAP))
                                         .child(editor)
-                                        .child(status),
+                                        .child(status)
+                                        .when(!code_mode, |pane| {
+                                            pane.child(render_template_preview(
+                                                &current.template_preview,
+                                                language,
+                                                cx,
+                                            ))
+                                        }),
                                 )
                                 .when_some(runtime_error, |field, error| {
                                     field.child(
@@ -799,6 +812,55 @@ fn field_label(label: &str, cx: &App) -> gpui::Div {
         .font_semibold()
         .text_color(cx.theme().foreground)
         .child(label.to_owned())
+}
+
+fn preview_text(template: &str) -> SharedString {
+    ChatTemplate::compile(template)
+        .render(PREVIEW_BPM)
+        .unwrap_or_default()
+        .into()
+}
+
+fn render_template_preview(
+    preview: &SharedString,
+    language: Language,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let empty = preview.trim().is_empty();
+    v_flex()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .mt_2()
+        .gap_1()
+        .child(field_label(i18n::t(language, keys::CHATBOX_PREVIEW), cx).flex_none())
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.list_head)
+                .child(
+                    div()
+                        .id("chatbox-preview-message")
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .line_height(px(19.))
+                        .whitespace_normal()
+                        .when(empty, |text| {
+                            text.text_color(theme.muted_foreground)
+                                .child(i18n::t(language, keys::CHATBOX_PREVIEW_EMPTY))
+                        })
+                        .when(!empty, |text| text.child(preview.clone()))
+                        .scrollable(ScrollbarAxis::Vertical),
+                ),
+        )
 }
 
 fn render_mode_picker(

@@ -119,6 +119,8 @@ pub mod keys {
     pub const CHATBOX_TEXT: &str = "chatbox.text";
     pub const CHATBOX_TEXT_MODE: &str = "chatbox.text_mode";
     pub const CHATBOX_CODE_MODE: &str = "chatbox.code_mode";
+    pub const CHATBOX_PREVIEW: &str = "chatbox.preview";
+    pub const CHATBOX_PREVIEW_EMPTY: &str = "chatbox.preview_empty";
     pub const CHATBOX_CODE_EMPTY: &str = "chatbox.code_empty";
     pub const CHATBOX_CODE_READ_FAILED: &str = "chatbox.code_read_failed";
     pub const CHATBOX_CODE_LOAD_FAILED: &str = "chatbox.code_load_failed";
@@ -398,6 +400,8 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TEXT => Some("Chat text"),
         keys::CHATBOX_TEXT_MODE => Some("Text mode"),
         keys::CHATBOX_CODE_MODE => Some("Code mode"),
+        keys::CHATBOX_PREVIEW => Some("In-game preview"),
+        keys::CHATBOX_PREVIEW_EMPTY => Some("Enter text to preview your message."),
         keys::CHATBOX_CODE_EMPTY => Some("Enter JavaScript before saving."),
         keys::CHATBOX_CODE_READ_FAILED => Some("Could not read the editor. Try saving again."),
         keys::CHATBOX_CODE_LOAD_FAILED => Some("Could not load the JavaScript editor."),
@@ -651,6 +655,8 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TEXT => Some("聊天文本"),
         keys::CHATBOX_TEXT_MODE => Some("文本模式"),
         keys::CHATBOX_CODE_MODE => Some("代码模式"),
+        keys::CHATBOX_PREVIEW => Some("游戏内消息预览"),
+        keys::CHATBOX_PREVIEW_EMPTY => Some("输入文本后即可预览。"),
         keys::CHATBOX_CODE_EMPTY => Some("请输入 JavaScript 代码。"),
         keys::CHATBOX_CODE_READ_FAILED => Some("暂时无法读取编辑器，请再次保存。"),
         keys::CHATBOX_CODE_LOAD_FAILED => Some("无法加载 JavaScript 编辑器。"),
