@@ -20,7 +20,7 @@ const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 const WINDOWS_EDITOR_ORIGIN: &str = "http://chatbox-editor.localhost";
 const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; worker-src blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/editor.css">
 <style>
@@ -34,7 +34,7 @@ pub(crate) struct WebCodeEditor {
     pub(crate) view: Entity<WebView>,
     _clipboard_task: Task<()>,
     #[cfg(target_os = "macos")]
-    _shortcuts: Option<macos::Shortcuts>,
+    _keyboard_monitor: Option<macos::KeyboardMonitor>,
 }
 
 impl WebCodeEditor {
@@ -117,7 +117,7 @@ impl WebCodeEditor {
         };
         let editor = builder.build_as_child(window)?;
         #[cfg(target_os = "macos")]
-        let shortcuts = macos::Shortcuts::new(&editor);
+        let keyboard_monitor = macos::KeyboardMonitor::new(&editor);
         let view = cx.new(|cx| WebView::new(editor, window, cx));
         let weak_view = view.downgrade();
         let clipboard_task = cx.spawn(async move |cx| {
@@ -138,7 +138,7 @@ impl WebCodeEditor {
                 view,
                 _clipboard_task: clipboard_task,
                 #[cfg(target_os = "macos")]
-                _shortcuts: shortcuts,
+                _keyboard_monitor: keyboard_monitor,
             },
             receive,
         ))
@@ -197,7 +197,7 @@ fn is_editor_url(url: &str) -> bool {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum ClipboardRequest {
     Copy { text: String },
     Cut { text: String, id: u32 },
@@ -231,43 +231,22 @@ fn handle_clipboard(request: ClipboardRequest, view: &WebView, cx: &App) {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn write_clipboard(text: &str, _: &App) -> bool {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
-}
-
-#[cfg(target_os = "macos")]
-fn read_clipboard(_: &App) -> Option<String> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-
-    NSPasteboard::generalPasteboard()
-        .stringForType(unsafe { NSPasteboardTypeString })
-        .map(|text| text.to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn write_clipboard(text: &str, _: &App) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-
-    let owner = unsafe { GetActiveWindow() };
-    if owner.0.is_null() {
-        return false;
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Could not write OSC editor text to the system clipboard");
+            false
+        }
     }
-    let Ok(_clipboard) = clipboard_win::Clipboard::new_attempts_for(owner.0, 10) else {
-        return false;
-    };
-    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    clipboard_win::raw::set_string(&text).is_ok()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn read_clipboard(_: &App) -> Option<String> {
-    clipboard_win::get_clipboard_string().ok()
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -283,17 +262,12 @@ fn read_clipboard(cx: &App) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{ptr, ptr::NonNull};
+    use std::ptr::NonNull;
 
     use block2::RcBlock;
-    use objc2::{
-        class, msg_send,
-        rc::Retained,
-        runtime::{AnyObject, Bool},
-        MainThreadMarker,
-    };
+    use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSView};
-    use objc2_foundation::{ns_string, NSString};
+    use objc2_foundation::ns_string;
     use objc2_web_kit::WKWebView;
     use wry::WebViewExtMacOS as _;
 
@@ -307,71 +281,67 @@ mod macos {
                 .is_some_and(|responder| &*responder == content || responder.isDescendantOf(view))
     }
 
-    fn evaluate(view: &WKWebView, script: &NSString) {
-        // This is always called on the AppKit main thread.
-        unsafe { view.evaluateJavaScript_completionHandler(script, None) };
+    fn normalize_arrow(event: &NSEvent, window_number: isize) -> Option<Retained<NSEvent>> {
+        let character = match event.keyCode() {
+            123 => ns_string!("\u{f702}"),
+            124 => ns_string!("\u{f703}"),
+            125 => ns_string!("\u{f701}"),
+            126 => ns_string!("\u{f700}"),
+            _ => return None,
+        };
+        let navigation = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+        let modifiers = event.modifierFlags();
+        if modifiers.contains(navigation)
+            && event.characters().as_deref() == Some(character)
+            && event.charactersIgnoringModifiers().as_deref() == Some(character)
+        {
+            return None;
+        }
+
+        // Hand AppKit a single navigation event at its original dispatch point.
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            event.r#type(),
+            event.locationInWindow(),
+            modifiers | navigation,
+            event.timestamp(),
+            window_number,
+            None,
+            character,
+            character,
+            event.isARepeat(),
+            event.keyCode(),
+        )
     }
 
-    pub(super) struct Shortcuts(Retained<AnyObject>);
+    pub(super) struct KeyboardMonitor(Retained<AnyObject>);
 
-    impl Shortcuts {
+    impl KeyboardMonitor {
         pub(super) fn new(editor: &wry::WebView) -> Option<Self> {
             let view = editor.webview();
             let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
                 // AppKit keeps this event alive until the monitor returns.
                 let key = unsafe { event.as_ref() };
-                if !has_keyboard_focus(&view) {
+                if !matches!(key.keyCode(), 123..=126) || !has_keyboard_focus(&view) {
                     return event.as_ptr();
                 }
                 let Some(mtm) = MainThreadMarker::new() else {
                     return event.as_ptr();
                 };
                 let app = NSApplication::sharedApplication(mtm);
-                let window = key.window(mtm).or_else(|| app.keyWindow());
-                if window.is_none() || window != view.window() {
+                let Some(window) = key
+                    .window(mtm)
+                    .or_else(|| app.keyWindow())
+                    .filter(|window| view.window().as_deref() == Some(window))
+                else {
                     return event.as_ptr();
-                }
-                let modifiers = key.modifierFlags();
-                if !modifiers.contains(NSEventModifierFlags::Command)
-                    || modifiers
-                        .intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
-                {
-                    return event.as_ptr();
-                }
-                let shifted = modifiers.contains(NSEventModifierFlags::Shift);
-                let character = key
-                    .charactersIgnoringModifiers()
-                    .map(|value| value.to_string());
-                let command = match character.as_deref() {
-                    Some("f" | "F") if !shifted => Some(ns_string!("window.chatboxEditor?.find()")),
-                    Some("c" | "C") if !shifted => {
-                        Some(ns_string!("window.chatboxEditor?.clipboard('copy')"))
-                    }
-                    Some("x" | "X") if !shifted => {
-                        Some(ns_string!("window.chatboxEditor?.clipboard('cut')"))
-                    }
-                    Some("v" | "V") => Some(ns_string!("window.chatboxEditor?.clipboard('paste')")),
-                    _ => None,
                 };
-                if let Some(command) = command {
-                    evaluate(&view, command);
-                    return ptr::null_mut();
-                }
-                // Wry turns off key equivalents for child views. Ask WebKit
-                // directly before GPUI's window or the app menu sees them.
-                let handled: Bool = unsafe {
-                    msg_send![super(&*view, class!(WKWebView)), performKeyEquivalent: key]
-                };
-                if handled.as_bool() {
-                    ptr::null_mut()
-                } else {
-                    event.as_ptr()
-                }
+                normalize_arrow(key, window.windowNumber())
+                    .map_or(event.as_ptr(), Retained::autorelease_ptr)
             });
-            // The monitor returns either the same live event or null.
+            // AppKit owns dispatch, including for a replacement event.
             unsafe {
                 NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                    NSEventMask::KeyDown,
+                    NSEventMask::KeyDown | NSEventMask::KeyUp,
                     &handler,
                 )
             }
@@ -379,10 +349,32 @@ mod macos {
         }
     }
 
-    impl Drop for Shortcuts {
+    impl Drop for KeyboardMonitor {
         fn drop(&mut self) {
             // This token came from AppKit's local monitor registration.
             unsafe { NSEvent::removeMonitor(&self.0) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_ipc_accepts_only_its_document_and_request_schema() {
+        assert!(is_editor_url("chatbox-editor://localhost/"));
+        assert!(is_editor_url("http://chatbox-editor.localhost/"));
+        assert!(!is_editor_url("https://example.com/"));
+        assert!(!is_editor_url("chatbox-editor://localhost/editor.js"));
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"paste","id":1}"#),
+            Ok(ClipboardRequest::Paste { id: 1 })
+        ));
+        assert!(serde_json::from_str::<ClipboardRequest>(
+            r#"{"type":"paste","id":1,"extra":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClipboardRequest>(r#"{"type":"unknown"}"#).is_err());
     }
 }

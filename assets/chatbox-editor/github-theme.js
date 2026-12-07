@@ -31,6 +31,7 @@ export function defineGitHubThemes() {
         { token: "number", foreground: palette.number.slice(1) },
         { token: "regexp", foreground: palette.string.slice(1) },
         { token: "type.identifier", foreground: palette.name.slice(1) },
+        { token: "delimiter.doc", foreground: palette.name.slice(1) },
       ],
       colors: {
         "editor.background": palette.background,

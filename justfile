@@ -1,5 +1,7 @@
+macos_dev_runner := '''--config 'target."cfg(target_os = \"macos\")".runner = ["bash", "scripts/run-macos.sh"]' '''
+
 run:
-    cargo run --bin vrchat-fast-heart
+    cargo run --bin vrchat-fast-heart {{ if os() == "macos" { macos_dev_runner } else { "" } }}
 
 run-osc-server:
     cargo run --bin osc-server

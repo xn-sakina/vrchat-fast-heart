@@ -148,6 +148,11 @@ fn main() -> anyhow::Result<()> {
                 )
             )
         });
+
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if std::env::var("VRCHAT_FAST_HEART_DEV_RUN").as_deref() == Ok("1") {
+            cx.activate(true);
+        }
     });
 
     if let Ok(runtime) = Arc::try_unwrap(runtime) {

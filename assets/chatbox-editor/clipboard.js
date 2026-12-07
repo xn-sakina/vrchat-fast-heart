@@ -1,6 +1,7 @@
 const commands = { c: "copy", x: "cut", v: "paste" };
+const physicalCommands = { KeyC: "copy", KeyX: "cut", KeyV: "paste" };
 
-export function installClipboard(container, view, model, codeHasFocus, macOS) {
+export function installClipboard(container, view, model, macOS) {
   let nextId = 0;
   const pendingEdits = new Map();
 
@@ -11,7 +12,7 @@ export function installClipboard(container, view, model, codeHasFocus, macOS) {
   }
 
   function clipboard(command) {
-    const inCode = codeHasFocus();
+    const inCode = view.hasTextFocus();
     const field = inCode ? null : focusedField(container);
     if (!inCode && !field) return false;
 
@@ -20,7 +21,7 @@ export function installClipboard(container, view, model, codeHasFocus, macOS) {
       if (!readOnly) {
         request("paste", (text) => {
           if (!text) return;
-          if (inCode && codeHasFocus() && !view.getRawOptions().readOnly) {
+          if (inCode && view.hasTextFocus() && !view.getRawOptions().readOnly) {
             view.trigger("keyboard", "paste", { text });
           } else if (field && focusedField(container) === field && !field.readOnly) {
             replaceFieldSelection(field, text);
@@ -45,7 +46,7 @@ export function installClipboard(container, view, model, codeHasFocus, macOS) {
       }
       const version = model.getVersionId();
       cut = () => {
-        if (!codeHasFocus() || view.getRawOptions().readOnly || model.getVersionId() !== version) return;
+        if (!view.hasTextFocus() || view.getRawOptions().readOnly || model.getVersionId() !== version) return;
         const current = view.getSelections();
         if (current.length === selections.length &&
             current.every((selection, i) => selection.equalsSelection(selections[i]))) {
@@ -74,19 +75,25 @@ export function installClipboard(container, view, model, codeHasFocus, macOS) {
   container.addEventListener("keydown", (event) => {
     const shortcut = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
     if (!shortcut || event.altKey || event.isComposing) return;
-    const command = commands[event.key.toLowerCase()];
+    const key = event.key.toLowerCase();
+    const command = /^[a-z]$/.test(key) ? commands[key] : physicalCommands[event.code];
     if (!command || (event.shiftKey && command !== "paste") || !clipboard(command)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
   }, true);
 
-  return {
-    clipboard,
-    completeClipboard(id, result) {
-      const complete = pendingEdits.get(id);
-      pendingEdits.delete(id);
-      complete?.(result);
-    },
+  for (const command of ["copy", "cut", "paste"]) {
+    container.addEventListener(command, (event) => {
+      if (!clipboard(command)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
+
+  return function completeClipboard(id, result) {
+    const complete = pendingEdits.get(id);
+    pendingEdits.delete(id);
+    complete?.(result);
   };
 }
 

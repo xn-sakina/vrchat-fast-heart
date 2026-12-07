@@ -3,27 +3,17 @@ import { getJavaScriptWorker, javascriptDefaults } from "monaco-editor/language/
 import { language } from "monaco-editor/languages/definitions/javascript/javascript.js";
 import { installClipboard } from "./clipboard.js";
 import { defineGitHubThemes } from "./github-theme.js";
-import { installMacInput } from "./macos-input.js";
 
 const { code, dark, enabled, macOS } = JSON.parse(document.querySelector("#settings").textContent);
 const container = document.querySelector("#editor");
-const liveDiagnostics = "chatbox-live-syntax";
+const liveDiagnostics = "chatbox-live-javascript";
 const saveDiagnostics = "chatbox-save-syntax";
-const workerUrls = new Map();
-
 window.MonacoEnvironment = {
-  async getWorker(_id, label) {
-    // WKWebView does not load Worker scripts directly from a custom URL scheme.
+  getWorker(_id, label) {
     const file = label === "javascript" || label === "typescript"
       ? "/typescript.worker.js"
       : "/editor.worker.js";
-    if (!workerUrls.has(file)) {
-      workerUrls.set(file, fetch(file).then(async (response) => {
-        if (!response.ok) throw new Error(`Could not load ${file}: ${response.status}`);
-        return URL.createObjectURL(new Blob([await response.text()], { type: "text/javascript" }));
-      }));
-    }
-    return new Worker(await workerUrls.get(file), { name: label });
+    return new Worker(new URL(file, document.baseURI), { name: label });
   },
 };
 
@@ -33,7 +23,32 @@ javascriptDefaults.setModeConfiguration({
   ...javascriptDefaults.modeConfiguration,
   diagnostics: false,
 });
-languages.setMonarchTokensProvider("javascript", language);
+javascriptDefaults.setCompilerOptions({
+  ...javascriptDefaults.getCompilerOptions(),
+  checkJs: true,
+});
+languages.setMonarchTokensProvider("javascript", {
+  ...language,
+  tokenizer: {
+    ...language.tokenizer,
+    jsdoc: [
+      [/\*\//, "comment.doc", "@pop"],
+      [/(@[\w-]+)([ \t]+)(\{)/, [
+        "keyword.doc", "comment.doc", { token: "delimiter.doc", next: "@jsdocType" },
+      ]],
+      [/@[\w-]+/, "keyword.doc"],
+      [/[^@*/]+|./, "comment.doc"],
+    ],
+    jsdocType: [
+      [/\*\//, "comment.doc", "@popall"],
+      [/\{/, "delimiter.doc", "@push"],
+      [/\}/, "delimiter.doc", "@pop"],
+      [/[\w$]+/, "type.identifier.doc"],
+      [/[|&<>\[\]?!,:.=*()]/, "delimiter.doc"],
+      [/./, "comment.doc"],
+    ],
+  },
+});
 defineGitHubThemes();
 
 const model = editor.createModel(code, "javascript", Uri.file("/chatbox.js"));
@@ -46,7 +61,6 @@ const view = editor.create(container, {
   automaticLayout: true,
   readOnly: !enabled,
   renderValidationDecorations: "on",
-  editContext: false,
   wordWrap: "off",
   lineNumbersMinChars,
   lineDecorationsWidth: 6,
@@ -61,37 +75,37 @@ const view = editor.create(container, {
   find: { globalFindClipboard: false },
 });
 
-const codeHasFocus = () => view.hasTextFocus() ||
-  !!container.querySelector("textarea.inputarea:focus");
-const clipboard = installClipboard(container, view, model, codeHasFocus, macOS);
-if (macOS) installMacInput(container, view, codeHasFocus);
+const completeClipboard = installClipboard(container, view, model, macOS);
 
 let diagnosticTimer;
-function scheduleSyntaxCheck() {
+function scheduleDiagnostics() {
   clearTimeout(diagnosticTimer);
   diagnosticTimer = setTimeout(async () => {
     const version = model.getVersionId();
     try {
       const getWorker = await getJavaScriptWorker();
       const worker = await getWorker(model.uri);
-      const problems = await worker.getSyntacticDiagnostics(model.uri.toString());
+      const uri = model.uri.toString();
+      const syntax = await worker.getSyntacticDiagnostics(uri);
+      if (model.getVersionId() !== version) return;
+      const problems = syntax.length ? syntax : await worker.getSemanticDiagnostics(uri);
       if (model.getVersionId() !== version) return;
 
       const markers = problems.map(({ start = 0, length = 0, messageText }) => ({
         ...Range.fromPositions(model.getPositionAt(start), model.getPositionAt(start + length)),
-        message: syntaxMessage(messageText),
+        message: diagnosticMessage(messageText),
         severity: MarkerSeverity.Error,
       }));
       editor.setModelMarkers(model, liveDiagnostics, markers);
     } catch (error) {
-      console.error("Could not check JavaScript syntax", error);
+      console.error("Could not check JavaScript", error);
     }
   }, 120);
 }
 
-function syntaxMessage(message) {
+function diagnosticMessage(message) {
   if (typeof message === "string") return message;
-  return [message.messageText, ...(message.next ?? []).map(syntaxMessage)].join("\n");
+  return [message.messageText, ...(message.next ?? []).map(diagnosticMessage)].join("\n");
 }
 
 let pendingReveal;
@@ -113,19 +127,16 @@ model.onDidChangeContent(() => {
   }
   pendingReveal = undefined;
   editor.setModelMarkers(model, saveDiagnostics, []);
-  scheduleSyntaxCheck();
+  scheduleDiagnostics();
 });
 
 window.chatboxEditor = {
-  ...clipboard,
+  completeClipboard,
   read() {
     return model.getValue();
   },
   focus() {
     view.focus();
-  },
-  find() {
-    view.getAction("actions.find").run();
   },
   setEnabled(value) {
     view.updateOptions({ readOnly: !value });
@@ -154,5 +165,5 @@ window.chatboxEditor = {
   },
 };
 
-scheduleSyntaxCheck();
+scheduleDiagnostics();
 window.ipc?.postMessage("ready");
