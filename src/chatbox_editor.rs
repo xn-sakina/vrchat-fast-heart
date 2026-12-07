@@ -665,6 +665,7 @@ fn save_draft(
     let mut settings = current.settings.clone();
     let saved_code = app.read(cx).state.settings.chatbox.code.clone();
     let validation_slot = Arc::clone(&app.read(cx).chatbox_validation_slot);
+    let runtime = app.read(cx).runtime_handle();
     let editor = current.code_editor.ready();
     if settings.code_mode && editor.is_none() {
         return;
@@ -709,15 +710,9 @@ fn save_draft(
             let Some(code) = code_to_validate(&mut settings, &saved_code)? else {
                 return Ok(None);
             };
-            let code = code.to_owned();
-            cx.background_executor()
-                .spawn(async move {
-                    let _slot = validation_slot.lock().await;
-                    Script::validate(&code).map(Some).map_err(|error| {
-                        SaveCodeError::Syntax(SyntaxDiagnostic::from_error(&error))
-                    })
-                })
+            validate_code(&runtime, validation_slot, code.to_owned())
                 .await
+                .map(Some)
         }
         .await;
         let _ = cx.update(|window, cx| {
@@ -766,6 +761,26 @@ struct SourceReply {
 enum SaveCodeError {
     Message(&'static str),
     Syntax(SyntaxDiagnostic),
+}
+
+async fn validate_code(
+    runtime: &tokio::runtime::Handle,
+    slot: Arc<tokio::sync::Mutex<()>>,
+    code: String,
+) -> Result<Script, SaveCodeError> {
+    let guard = slot.lock_owned().await;
+    // On macOS, GPUI's GCD worker stack can overflow during cold WASM translation.
+    runtime
+        .spawn_blocking(move || {
+            let _guard = guard;
+            Script::validate(&code)
+                .map_err(|error| SaveCodeError::Syntax(SyntaxDiagnostic::from_error(&error)))
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "OSC script validation worker failed");
+            SaveCodeError::Message(keys::CHATBOX_CODE_VALIDATION_FAILED)
+        })?
 }
 
 fn code_to_validate<'a>(
@@ -976,10 +991,31 @@ fn prepare_next_input(app: &Entity<FastHeartApp>, window: &mut Window, cx: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::{code_to_validate, keys, ChatboxSettings, SaveCodeError};
+    use super::{code_to_validate, keys, validate_code, Arc, ChatboxSettings, SaveCodeError};
     use crate::chatbox::{HIGHLIGHT_QUERY, SUPPORTED_STYLE, UNKNOWN_STYLE};
     use gpui_component::highlighter::HighlightTheme;
     use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+
+    #[tokio::test]
+    async fn rejects_invalid_source_and_allows_the_next_save() {
+        let runtime = tokio::runtime::Handle::current();
+        let slot = Arc::default();
+        let invalid = "function main() {\n  const value = ;\n}";
+        let Err(SaveCodeError::Syntax(diagnostic)) =
+            validate_code(&runtime, Arc::clone(&slot), invalid.into()).await
+        else {
+            panic!("expected a syntax diagnostic");
+        };
+        let diagnostic = serde_json::to_value(diagnostic).unwrap();
+        assert_eq!(diagnostic["line"], 2);
+        assert!(diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("SyntaxError"));
+        assert!(validate_code(&runtime, slot, "function main() {}".into())
+            .await
+            .is_ok());
+    }
 
     #[test]
     fn empty_code_resets_to_default_only_when_saving_text_mode() {

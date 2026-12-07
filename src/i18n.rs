@@ -128,6 +128,7 @@ pub mod keys {
     pub const CHATBOX_CODE_RETRY: &str = "chatbox.code_retry";
     pub const CHATBOX_CODE_TOO_LONG: &str = "chatbox.code_too_long";
     pub const CHATBOX_CODE_SYNTAX_ERROR: &str = "chatbox.code_syntax_error";
+    pub const CHATBOX_CODE_VALIDATION_FAILED: &str = "chatbox.code_validation_failed";
     pub const CHATBOX_CODE_RUNTIME_HINT: &str = "chatbox.code_runtime_hint";
     pub const CHATBOX_CODE_RUNTIME_ERROR: &str = "chatbox.code_runtime_error";
     pub const CHATBOX_CANCEL: &str = "chatbox.cancel";
@@ -410,6 +411,7 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE_RETRY => Some("Retry"),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript source exceeds 32 KiB."),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("Fix the syntax error before saving."),
+        keys::CHATBOX_CODE_VALIDATION_FAILED => Some("Could not validate the script. Try saving again."),
         keys::CHATBOX_CODE_RUNTIME_HINT => Some("Script paused after an error. Edit and save the code to resume."),
         keys::CHATBOX_CODE_RUNTIME_ERROR => Some("Runtime error. Edit and save the code to resume."),
         keys::CHATBOX_CANCEL => Some("Cancel"),
@@ -666,6 +668,7 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE_RETRY => Some("重试"),
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript 源码超出 32 KiB。"),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("有语法错误，请修复后再保存"),
+        keys::CHATBOX_CODE_VALIDATION_FAILED => Some("暂时无法校验代码，请再次保存。"),
         keys::CHATBOX_CODE_RUNTIME_HINT => Some("代码出错后已暂停。修改并保存代码后恢复发送。"),
         keys::CHATBOX_CODE_RUNTIME_ERROR => Some("运行报错。修改并保存代码后恢复发送。"),
         keys::CHATBOX_CANCEL => Some("取消"),

@@ -991,6 +991,10 @@ impl FastHeartApp {
         self.persist_live_settings();
     }
 
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
+    }
+
     pub(crate) fn chatbox_error(&self) -> Option<&str> {
         let settings = &self.state.settings.chatbox;
         if settings.enabled && settings.code_mode {
