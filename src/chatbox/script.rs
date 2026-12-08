@@ -11,11 +11,8 @@ use wasmi::{
     StoreLimitsBuilder, WasmParams, WasmResults,
 };
 
-use crate::{
-    chatbox::{chat_message, limit_chars, CHATBOX_INPUT, MAX_CODE_BYTES},
-    config::validate_osc_path_with_language,
-    i18n::Language,
-};
+use super::{chat_message, limit_chars, CHATBOX_INPUT, MAX_CODE_BYTES};
+use crate::{config::validate_osc_path_with_language, i18n::Language};
 
 const INIT_TIME_LIMIT: Duration = Duration::from_millis(750);
 // Fuel limits guest CPU work. The wall deadline also allows for host scheduling delays.
@@ -80,7 +77,7 @@ impl Sandbox {
         let engine = Engine::new(&config);
         let module = Module::new(
             &engine,
-            &include_bytes!("../assets/chatbox-editor/quickjs.wasm")[..],
+            &include_bytes!("../../assets/chatbox-runtime/quickjs.wasm")[..],
         )?;
         let mut linker = Linker::<Host>::new(&engine);
         link_guest_imports(&mut linker)?;
@@ -97,6 +94,7 @@ pub(crate) struct Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chatbox::DEFAULT_CODE;
 
     fn run(script: &Script, bpm: u16, history: &[u16]) -> Result<Vec<OscMessage>> {
         script.run(bpm, history, "/avatar/parameters/BPM")
@@ -329,7 +327,7 @@ mod tests {
     #[ignore]
     fn measure_default_script() {
         let start = Instant::now();
-        let script = Script::validate(include_str!("chatbox_default.js")).unwrap();
+        let script = Script::validate(DEFAULT_CODE).unwrap();
         let cold = start.elapsed();
         let start = Instant::now();
         for (index, bpm) in (75..=175).cycle().take(1000).enumerate() {
@@ -635,7 +633,7 @@ impl Vm {
         };
         self.store.set_fuel(INIT_FUEL)?;
         self.store.data_mut().deadline = Instant::now() + INIT_TIME_LIMIT;
-        let bridge = include_str!("chatbox_bridge.js");
+        let bridge = include_str!("../../assets/chatbox-runtime/bridge.js");
         let bootstrap = format!("{bridge}({MAX_MESSAGES}, {MAX_PARAMS}, {MAX_TEXT_UNITS})");
         let code = self.write(bootstrap.as_bytes())?;
         let name = self.write(b"osc-bridge.js")?;

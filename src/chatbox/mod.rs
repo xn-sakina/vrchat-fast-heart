@@ -11,12 +11,21 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
-use crate::{chatbox_script::Script, heart_rate::HeartRateSnapshot};
+mod editor;
+mod script;
+mod web_editor;
+
+use crate::heart_rate::HeartRateSnapshot;
+
+pub(crate) use editor::{new_chatbox_input, prepare_highlighting};
+pub(crate) use script::Script;
+pub(crate) use web_editor::WebCodeEditor;
 
 pub const MAX_LENGTH: usize = 144;
 pub(crate) const MAX_CODE_BYTES: usize = 32 * 1024;
 pub(crate) const CHATBOX_INPUT: &str = "/chatbox/input";
 const DEFAULT_TEMPLATE: &str = "♡ {{bpm}}";
+const DEFAULT_CODE: &str = include_str!("../../assets/chatbox-runtime/default.js");
 const TEMPLATE_NAME: &str = "chatbox";
 const BPM_VARIABLE: &str = "bpm";
 pub(crate) const SUPPORTED_STYLE: &str = "link_text";
@@ -82,7 +91,7 @@ impl ChatboxSettings {
 }
 
 pub(crate) fn default_code() -> String {
-    include_str!("chatbox_default.js").to_owned()
+    DEFAULT_CODE.to_owned()
 }
 
 pub(crate) enum ChatboxProgram {
@@ -357,7 +366,7 @@ mod tests {
         assert!(settings.enabled);
         assert!(!settings.code_mode);
         assert_eq!(settings.template, "BPM {{bpm}}");
-        assert_eq!(settings.code, include_str!("chatbox_default.js"));
+        assert_eq!(settings.code, DEFAULT_CODE);
     }
 
     #[test]

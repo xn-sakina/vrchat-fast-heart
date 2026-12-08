@@ -24,12 +24,12 @@ use gpui_component::{
     StyledExt as _,
 };
 
+use super::script::{Script, SyntaxDiagnostic};
+use super::web_editor::{WebCodeEditor, WebEditorSession};
 use crate::app::FastHeartApp;
 use crate::chatbox::{
     self, ChatTemplate, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
 };
-use crate::chatbox_script::{Script, SyntaxDiagnostic};
-use crate::chatbox_web_editor::{WebCodeEditor, WebEditorSession};
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
 use crate::i18n::{self, keys, Language};
 

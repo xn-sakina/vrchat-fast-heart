@@ -16,7 +16,7 @@ use wry::{
 #[cfg(compressed_editor_assets)]
 use {flate2::bufread::GzDecoder, std::io::Read as _};
 
-use crate::{chatbox::MAX_CODE_BYTES, chatbox_script::SyntaxDiagnostic};
+use super::{script::SyntaxDiagnostic, MAX_CODE_BYTES};
 
 macro_rules! editor_asset {
     ($name:literal) => {{

@@ -522,8 +522,7 @@ async fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chatbox::{ChatboxSettings, CHATBOX_INPUT};
-    use crate::chatbox_script::Script;
+    use crate::chatbox::{ChatboxSettings, Script, CHATBOX_INPUT};
     use crate::i18n::Language;
 
     fn program_from_settings(settings: ChatboxSettings) -> Arc<ChatboxProgram> {

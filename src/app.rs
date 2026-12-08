@@ -15,10 +15,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
-use crate::chatbox::{ChatboxProgram, ChatboxSettings};
-use crate::chatbox_editor::new_chatbox_input;
-use crate::chatbox_script::Script;
-use crate::chatbox_web_editor::WebCodeEditor;
+use crate::chatbox::{new_chatbox_input, ChatboxProgram, ChatboxSettings, Script, WebCodeEditor};
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;

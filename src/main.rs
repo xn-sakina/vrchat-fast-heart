@@ -4,9 +4,6 @@ mod app;
 mod ble;
 mod bpm_value;
 mod chatbox;
-mod chatbox_editor;
-mod chatbox_script;
-mod chatbox_web_editor;
 mod config;
 mod gui;
 mod heart_chart;
@@ -104,7 +101,7 @@ fn main() -> anyhow::Result<()> {
 
     gpui_app.run(move |cx| {
         gpui_component::init(cx);
-        chatbox_editor::prepare_highlighting();
+        chatbox::prepare_highlighting();
 
         let window_height = cx
             .primary_display()

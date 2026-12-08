@@ -59,6 +59,7 @@ if (compress) {
 }
 if (cargoOutput) process.exit(0);
 
+const runtime = "../chatbox-runtime";
 const bundledPackages = new Set(["quickjs-wasi"]);
 for (const path of Object.keys(metafile.inputs)) {
   const match = path.match(/^node_modules\/(@[^/]+\/[^/]+|[^/]+)/);
@@ -76,6 +77,6 @@ const licenses = await Promise.all([...bundledPackages].sort().map(async (name) 
   ));
   return `${name}\n\n${notices.join("\n\n")}`;
 }));
-licenses.push(`QuickJS-NG\n\n${(await readFile("quickjs-ng.LICENSE", "utf8")).trim()}`);
+licenses.push(`QuickJS-NG\n\n${(await readFile(`${runtime}/quickjs-ng.LICENSE`, "utf8")).trim()}`);
 await writeFile("third-party.LICENSE", licenses.join("\n\n"));
-await copyFile("node_modules/quickjs-wasi/quickjs.wasm", "quickjs.wasm");
+await copyFile("node_modules/quickjs-wasi/quickjs.wasm", `${runtime}/quickjs.wasm`);
