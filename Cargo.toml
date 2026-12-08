@@ -1,6 +1,6 @@
 [package]
 name = "vrchat-fast-heart"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 rust-version = "1.89"
 description = "Native BLE heart-rate to OSC bridge for VRChat"
@@ -61,7 +61,7 @@ embed-resource = "3.0"
 name = "VRChat Fast Heart"
 identifier = "dev.vrchat-fast-heart.app"
 icon = []
-version = "1.0.3"
+version = "1.0.4"
 copyright = "Copyright (c) 2026"
 category = "Utility"
 short_description = "BLE heart-rate to OSC bridge"
