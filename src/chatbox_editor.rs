@@ -9,8 +9,8 @@ use futures::{future::Either, pin_mut};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_in_out, px, App, AppContext as _, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -18,7 +18,7 @@ use gpui_component::{
     highlighter::{LanguageConfig, LanguageRegistry},
     indicator::Indicator,
     input::{InputEvent, InputState},
-    scroll::ScrollbarAxis,
+    scroll::{Scrollbar, ScrollbarAxis, ScrollbarState},
     switch::Switch,
     v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, Icon, IconName, Sizable as _,
     StyledExt as _,
@@ -35,9 +35,11 @@ use crate::i18n::{self, keys, Language};
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
 const TEXT_EDITOR_HEIGHT: f32 = 121.;
-const CODE_EDITOR_HEIGHT: f32 = 245.;
+const CODE_EDITOR_HEIGHT: Pixels = px(245.);
 const EDITOR_STATUS_HEIGHT: f32 = 20.;
 const EDITOR_STATUS_GAP: f32 = 4.;
+// Room for the modal controls, labels, and margins outside the editor and error details.
+const ERROR_MODAL_RESERVED_HEIGHT: Pixels = px(315.);
 const PREVIEW_BPM: NonZeroU16 = NonZeroU16::new(67).unwrap();
 const MODE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
@@ -102,6 +104,8 @@ struct ChatboxDraft {
     save_task: Option<Task<()>>,
     saving_code: bool,
     code_feedback: Option<&'static str>,
+    error_scroll_handle: ScrollHandle,
+    error_scrollbar_state: ScrollbarState,
     _input_changes: Subscription,
 }
 
@@ -135,6 +139,8 @@ impl ChatboxDraft {
             save_task: None,
             saving_code: false,
             code_feedback: None,
+            error_scroll_handle: ScrollHandle::new(),
+            error_scrollbar_state: ScrollbarState::default(),
             _input_changes: template_changes,
         }
     }
@@ -338,7 +344,17 @@ impl FastHeartApp {
             let runtime_error = app
                 .read(cx)
                 .chatbox_error()
+                .filter(|_| code_mode)
                 .map(|error| gpui::SharedString::from(error.to_owned()));
+            let available_pane_height = window.viewport_size().height - ERROR_MODAL_RESERVED_HEIGHT;
+            let error_details_max_height =
+                (available_pane_height - CODE_EDITOR_HEIGHT).clamp(px(112.), px(216.));
+            let code_editor_height = if runtime_error.is_some() {
+                (available_pane_height - error_details_max_height)
+                    .clamp(px(160.), CODE_EDITOR_HEIGHT)
+            } else {
+                CODE_EDITOR_HEIGHT
+            };
             let web_view = current
                 .code_editor
                 .ready()
@@ -380,11 +396,11 @@ impl FastHeartApp {
 
             let editor = div()
                 .w_full()
-                .h(px(if code_mode {
-                    CODE_EDITOR_HEIGHT
+                .h(if code_mode {
+                    code_editor_height
                 } else {
-                    TEXT_EDITOR_HEIGHT
-                }))
+                    px(TEXT_EDITOR_HEIGHT)
+                })
                 .flex_none()
                 .font_family(OSC_EDITOR_FONT)
                 .text_sm()
@@ -464,6 +480,43 @@ impl FastHeartApp {
                             .child(format!("{length}/{MAX_LENGTH}")),
                     )
                 });
+            let error_details = runtime_error.map(|error| {
+                v_flex()
+                    .gap_1()
+                    .child(field_label(
+                        i18n::t(language, keys::CHATBOX_CODE_RUNTIME_ERROR),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.red.opacity(0.08))
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id("chatbox-run-error")
+                                            .max_h(error_details_max_height - px(2.))
+                                            .px_2()
+                                            .py_1()
+                                            .scrollbar_width(px(12.))
+                                            .track_scroll(&current.error_scroll_handle)
+                                            .overflow_y_scroll()
+                                            .text_xs()
+                                            .font_family(OSC_EDITOR_FONT)
+                                            .line_height(px(18.))
+                                            .child(error),
+                                    )
+                                    .child(div().absolute().inset_0().child(Scrollbar::vertical(
+                                        &current.error_scrollbar_state,
+                                        &current.error_scroll_handle,
+                                    ))),
+                            ),
+                    )
+            });
 
             style_osc_modal(modal)
                 .title(i18n::t(language, keys::CHATBOX_TITLE).to_owned())
@@ -524,7 +577,7 @@ impl FastHeartApp {
                                         .items_center()
                                         .justify_between()
                                         .child(field_label(
-                                            i18n::t(language, keys::CHATBOX_TEXT),
+                                            i18n::t(language, keys::CHATBOX_MESSAGE_CONFIG),
                                             cx,
                                         ))
                                         .child(render_mode_picker(
@@ -561,9 +614,8 @@ impl FastHeartApp {
                                     v_flex()
                                         .w_full()
                                         .flex_none()
-                                        .h(px(CODE_EDITOR_HEIGHT
-                                            + EDITOR_STATUS_GAP
-                                            + EDITOR_STATUS_HEIGHT))
+                                        .h(code_editor_height
+                                            + px(EDITOR_STATUS_GAP + EDITOR_STATUS_HEIGHT))
                                         .gap(px(EDITOR_STATUS_GAP))
                                         .child(editor)
                                         .child(status)
@@ -575,31 +627,7 @@ impl FastHeartApp {
                                             ))
                                         }),
                                 )
-                                .when_some(runtime_error.filter(|_| code_mode), |field, error| {
-                                    field.child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(field_label(
-                                                i18n::t(language, keys::CHATBOX_CODE_RUNTIME_ERROR),
-                                                cx,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .id("chatbox-run-error")
-                                                    .w_full()
-                                                    .h(px(84.))
-                                                    .px_2()
-                                                    .py_1()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .overflow_y_scroll()
-                                                    .text_xs()
-                                                    .font_family(OSC_EDITOR_FONT)
-                                                    .line_height(px(18.))
-                                                    .child(error),
-                                            ),
-                                    )
-                                }),
+                                .children(error_details),
                         ),
                 )
                 .footer(move |_, _, _, _| {

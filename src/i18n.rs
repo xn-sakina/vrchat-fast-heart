@@ -116,7 +116,7 @@ pub mod keys {
     pub const CHATBOX_TITLE: &str = "chatbox.title";
     pub const CHATBOX_DESCRIPTION: &str = "chatbox.description";
     pub const CHATBOX_ENABLE: &str = "chatbox.enable";
-    pub const CHATBOX_TEXT: &str = "chatbox.text";
+    pub const CHATBOX_MESSAGE_CONFIG: &str = "chatbox.message_config";
     pub const CHATBOX_TEXT_MODE: &str = "chatbox.text_mode";
     pub const CHATBOX_CODE_MODE: &str = "chatbox.code_mode";
     pub const CHATBOX_PREVIEW: &str = "chatbox.preview";
@@ -398,7 +398,7 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TITLE => Some("Configure Additional OSC Messages"),
         keys::CHATBOX_DESCRIPTION => Some("Send extra OSC messages with heart-rate updates."),
         keys::CHATBOX_ENABLE => Some("Send additional OSC messages"),
-        keys::CHATBOX_TEXT => Some("Chat text"),
+        keys::CHATBOX_MESSAGE_CONFIG => Some("Message Configuration"),
         keys::CHATBOX_TEXT_MODE => Some("Text mode"),
         keys::CHATBOX_CODE_MODE => Some("Code mode"),
         keys::CHATBOX_PREVIEW => Some("In-game preview"),
@@ -410,8 +410,8 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript source exceeds 32 KiB."),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("Fix the syntax error before saving."),
         keys::CHATBOX_CODE_VALIDATION_FAILED => Some("Could not validate the script. Try saving again."),
-        keys::CHATBOX_CODE_RUNTIME_HINT => Some("Script paused after an error. Edit and save the code to resume."),
-        keys::CHATBOX_CODE_RUNTIME_ERROR => Some("Runtime error. Edit and save the code to resume."),
+        keys::CHATBOX_CODE_RUNTIME_HINT => Some("Script error. Please fix the code."),
+        keys::CHATBOX_CODE_RUNTIME_ERROR => Some("Runtime Error Details"),
         keys::CHATBOX_CANCEL => Some("Cancel"),
         keys::CHATBOX_SAVE => Some("Save"),
         keys::CHATBOX_EMPTY => Some("Enter a message before saving."),
@@ -654,7 +654,7 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_TITLE => Some("配置额外 OSC 消息"),
         keys::CHATBOX_DESCRIPTION => Some("随心率上报发送额外的 OSC 消息。"),
         keys::CHATBOX_ENABLE => Some("启用额外 OSC 消息发送"),
-        keys::CHATBOX_TEXT => Some("聊天文本"),
+        keys::CHATBOX_MESSAGE_CONFIG => Some("消息配置"),
         keys::CHATBOX_TEXT_MODE => Some("文本模式"),
         keys::CHATBOX_CODE_MODE => Some("代码模式"),
         keys::CHATBOX_PREVIEW => Some("游戏内消息预览"),
@@ -666,8 +666,8 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_CODE_TOO_LONG => Some("JavaScript 源码超出 32 KiB。"),
         keys::CHATBOX_CODE_SYNTAX_ERROR => Some("有语法错误，请修复后再保存"),
         keys::CHATBOX_CODE_VALIDATION_FAILED => Some("暂时无法校验代码，请再次保存。"),
-        keys::CHATBOX_CODE_RUNTIME_HINT => Some("代码出错后已暂停。修改并保存代码后恢复发送。"),
-        keys::CHATBOX_CODE_RUNTIME_ERROR => Some("运行报错。修改并保存代码后恢复发送。"),
+        keys::CHATBOX_CODE_RUNTIME_HINT => Some("代码运行报错，请修复。"),
+        keys::CHATBOX_CODE_RUNTIME_ERROR => Some("运行错误详情"),
         keys::CHATBOX_CANCEL => Some("取消"),
         keys::CHATBOX_SAVE => Some("保存"),
         keys::CHATBOX_EMPTY => Some("聊天文本不能为空。"),
