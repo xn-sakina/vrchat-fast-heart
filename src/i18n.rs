@@ -115,7 +115,6 @@ pub mod keys {
     pub const CHATBOX_ENABLED_HINT: &str = "chatbox.enabled_hint";
     pub const CHATBOX_TITLE: &str = "chatbox.title";
     pub const CHATBOX_DESCRIPTION: &str = "chatbox.description";
-    pub const CHATBOX_CODE_DESCRIPTION: &str = "chatbox.code_description";
     pub const CHATBOX_ENABLE: &str = "chatbox.enable";
     pub const CHATBOX_TEXT: &str = "chatbox.text";
     pub const CHATBOX_TEXT_MODE: &str = "chatbox.text_mode";
@@ -397,8 +396,7 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_HINT => Some("Send additional OSC messages with heart rate"),
         keys::CHATBOX_ENABLED_HINT => Some("Additional OSC messages are enabled for heart-rate reporting"),
         keys::CHATBOX_TITLE => Some("Configure Additional OSC Messages"),
-        keys::CHATBOX_DESCRIPTION => Some("When enabled, this text is sent to in-game chat while reporting heart rate."),
-        keys::CHATBOX_CODE_DESCRIPTION => Some("The script runs at the heart-rate reporting interval and can send additional OSC messages."),
+        keys::CHATBOX_DESCRIPTION => Some("Send extra OSC messages with heart-rate updates."),
         keys::CHATBOX_ENABLE => Some("Send additional OSC messages"),
         keys::CHATBOX_TEXT => Some("Chat text"),
         keys::CHATBOX_TEXT_MODE => Some("Text mode"),
@@ -654,8 +652,7 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_HINT => Some("随心率上报发送额外的 OSC 消息"),
         keys::CHATBOX_ENABLED_HINT => Some("已启用额外 OSC 消息发送，上报时生效"),
         keys::CHATBOX_TITLE => Some("配置额外 OSC 消息"),
-        keys::CHATBOX_DESCRIPTION => Some("启用后，在上报心率时，会同步将如下文本发送到游戏内聊天消息。"),
-        keys::CHATBOX_CODE_DESCRIPTION => Some("代码按心率上报间隔运行，可以发送额外的 OSC 消息。"),
+        keys::CHATBOX_DESCRIPTION => Some("随心率上报发送额外的 OSC 消息。"),
         keys::CHATBOX_ENABLE => Some("启用额外 OSC 消息发送"),
         keys::CHATBOX_TEXT => Some("聊天文本"),
         keys::CHATBOX_TEXT_MODE => Some("文本模式"),

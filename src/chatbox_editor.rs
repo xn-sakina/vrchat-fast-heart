@@ -473,17 +473,10 @@ impl FastHeartApp {
                         .gap_3()
                         // Together with the modal's footer gap, this mirrors the description spacing.
                         .pb_3()
-                        .child(osc_modal_description(
-                            i18n::t(
-                                language,
-                                if code_mode {
-                                    keys::CHATBOX_CODE_DESCRIPTION
-                                } else {
-                                    keys::CHATBOX_DESCRIPTION
-                                },
-                            ),
-                            cx,
-                        ))
+                        .child(
+                            osc_modal_description(i18n::t(language, keys::CHATBOX_DESCRIPTION), cx)
+                                .truncate(),
+                        )
                         .child(
                             v_flex()
                                 .id("chatbox-switch-row")
