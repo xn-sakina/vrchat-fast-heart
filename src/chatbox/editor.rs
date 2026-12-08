@@ -20,6 +20,7 @@ use gpui_component::{
     input::{InputEvent, InputState},
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarState},
     switch::Switch,
+    tooltip::Tooltip,
     v_flex, ActiveTheme as _, ContextModal as _, Disableable as _, Icon, IconName, Sizable as _,
     StyledExt as _,
 };
@@ -99,6 +100,7 @@ struct ChatboxDraft {
     template_preview: SharedString,
     unknown_variable: bool,
     syntax: ChatboxSyntax,
+    code_editor_available: bool,
     code_editor: EditorState,
     editor_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
@@ -110,7 +112,13 @@ struct ChatboxDraft {
 }
 
 impl ChatboxDraft {
-    fn new(settings: ChatboxSettings, input: &Entity<InputState>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        mut settings: ChatboxSettings,
+        input: &Entity<InputState>,
+        code_editor_available: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        settings.code_mode &= code_editor_available;
         let template_changes = cx.subscribe(input, |draft, input, event, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -134,6 +142,7 @@ impl ChatboxDraft {
             settings,
             mode_transition: None,
             template_length,
+            code_editor_available,
             code_editor: EditorState::Idle,
             editor_task: None,
             save_task: None,
@@ -145,10 +154,14 @@ impl ChatboxDraft {
         }
     }
 
-    fn set_code_mode(&mut self, code_mode: bool) {
+    fn set_code_mode(&mut self, code_mode: bool) -> bool {
+        if self.settings.code_mode == code_mode || (code_mode && !self.code_editor_available) {
+            return false;
+        }
         let now = Instant::now();
         self.mode_transition = Some((now, self.mode_position(now).0));
         self.settings.code_mode = code_mode;
+        true
     }
 
     fn mode_position(&self, now: Instant) -> (f32, bool) {
@@ -169,10 +182,19 @@ impl ChatboxDraft {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(
-            self.code_editor,
-            EditorState::Loading | EditorState::Ready(_)
-        ) {
+        if !self.code_editor_available
+            || matches!(
+                self.code_editor,
+                EditorState::Loading | EditorState::Ready(_)
+            )
+        {
+            return;
+        }
+        // Recheck before constructing the native view in case the runtime was removed.
+        if !WebCodeEditor::runtime_available() {
+            self.code_editor_available = false;
+            self.set_code_mode(false);
+            cx.notify();
             return;
         }
         let host = app.update(cx, |app, cx| app.chatbox_web_editor(window, cx));
@@ -330,8 +352,9 @@ impl FastHeartApp {
             .take()
             .unwrap_or_else(|| new_chatbox_input(&settings.template, window, cx));
         let input_focus = input.focus_handle(cx);
-        let start_in_template = !settings.code_mode;
-        let draft = cx.new(|cx| ChatboxDraft::new(settings, &input, cx));
+        let code_editor_available = WebCodeEditor::runtime_available();
+        let draft = cx.new(|cx| ChatboxDraft::new(settings, &input, code_editor_available, cx));
+        let start_in_template = !draft.read(cx).settings.code_mode;
         let switch_focus = cx.focus_handle();
 
         let close_draft = draft.clone();
@@ -589,11 +612,10 @@ impl FastHeartApp {
                                                 mode_draft.update(cx, |draft, cx| {
                                                     if draft.saving_code
                                                         || !draft.settings.enabled
-                                                        || draft.settings.code_mode == code_mode
+                                                        || !draft.set_code_mode(code_mode)
                                                     {
                                                         return;
                                                     }
-                                                    draft.set_code_mode(code_mode);
                                                     if !code_mode {
                                                         draft.hide_code_editor(cx);
                                                         mode_input.focus_handle(cx).focus(window);
@@ -752,8 +774,7 @@ fn save_draft(
                         SaveCodeError::Message(message) => *message,
                         SaveCodeError::Syntax(_) => keys::CHATBOX_CODE_SYNTAX_ERROR,
                     });
-                    if matches!(&error, SaveCodeError::Syntax(_)) && !draft.settings.code_mode {
-                        draft.set_code_mode(true);
+                    if matches!(&error, SaveCodeError::Syntax(_)) && draft.set_code_mode(true) {
                         draft.show_code_editor(window, cx);
                     }
                     if let Some(editor) = draft.code_editor.ready() {
@@ -968,6 +989,7 @@ fn render_mode_picker(
             ]
             .map(|(code_mode, label)| {
                 let select = select.clone();
+                let unavailable = code_mode && !draft.code_editor_available;
                 h_flex()
                     .id(label)
                     .flex_none()
@@ -985,7 +1007,16 @@ fn render_mode_picker(
                         theme.muted_foreground
                     })
                     .child(i18n::t(language, label))
-                    .when(!disabled, |segment| {
+                    .when(unavailable, |segment| {
+                        segment
+                            .opacity(0.55)
+                            .cursor_not_allowed()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(i18n::t(language, keys::CHATBOX_WEBVIEW2_UNAVAILABLE))
+                                    .build(window, cx)
+                            })
+                    })
+                    .when(!disabled && !unavailable, |segment| {
                         segment
                             .tab_index(0)
                             .cursor_pointer()

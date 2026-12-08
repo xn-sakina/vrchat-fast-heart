@@ -66,6 +66,22 @@ pub(crate) struct WebEditorSession {
 }
 
 impl WebCodeEditor {
+    pub(crate) fn runtime_available() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            match wry::webview_version() {
+                Ok(version) => !version.trim().is_empty(),
+                Err(error) => {
+                    tracing::debug!(%error, "Could not detect the WebView2 Runtime");
+                    false
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        true
+    }
+
     pub(crate) fn new(window: &mut Window, cx: &mut App) -> Result<Self> {
         let (ready, receive) = watch::channel(false);
         let color = gpui::Rgba::from(cx.theme().background);

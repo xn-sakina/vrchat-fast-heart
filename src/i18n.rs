@@ -119,6 +119,7 @@ pub mod keys {
     pub const CHATBOX_MESSAGE_CONFIG: &str = "chatbox.message_config";
     pub const CHATBOX_TEXT_MODE: &str = "chatbox.text_mode";
     pub const CHATBOX_CODE_MODE: &str = "chatbox.code_mode";
+    pub const CHATBOX_WEBVIEW2_UNAVAILABLE: &str = "chatbox.webview2_unavailable";
     pub const CHATBOX_PREVIEW: &str = "chatbox.preview";
     pub const CHATBOX_PREVIEW_EMPTY: &str = "chatbox.preview_empty";
     pub const CHATBOX_CODE_EMPTY: &str = "chatbox.code_empty";
@@ -401,6 +402,9 @@ fn english_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_MESSAGE_CONFIG => Some("Message Configuration"),
         keys::CHATBOX_TEXT_MODE => Some("Text mode"),
         keys::CHATBOX_CODE_MODE => Some("Code mode"),
+        keys::CHATBOX_WEBVIEW2_UNAVAILABLE => {
+            Some("WebView2 is missing. Code mode is unavailable.")
+        }
         keys::CHATBOX_PREVIEW => Some("In-game preview"),
         keys::CHATBOX_PREVIEW_EMPTY => Some("Enter text to preview your message."),
         keys::CHATBOX_CODE_EMPTY => Some("Enter JavaScript before saving."),
@@ -657,6 +661,7 @@ fn chinese_text(key: &str) -> Option<&'static str> {
         keys::CHATBOX_MESSAGE_CONFIG => Some("消息配置"),
         keys::CHATBOX_TEXT_MODE => Some("文本模式"),
         keys::CHATBOX_CODE_MODE => Some("代码模式"),
+        keys::CHATBOX_WEBVIEW2_UNAVAILABLE => Some("系统缺少WebView2，代码模式不可用"),
         keys::CHATBOX_PREVIEW => Some("游戏内消息预览"),
         keys::CHATBOX_PREVIEW_EMPTY => Some("输入文本后即可预览。"),
         keys::CHATBOX_CODE_EMPTY => Some("请输入 JavaScript 代码。"),
