@@ -1,15 +1,15 @@
 use std::{
     sync::{LazyLock, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use rosc::{OscMessage, OscType};
+use tokio_util::sync::CancellationToken;
 use wasmi::{
     Caller, CompilationMode, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, WasmParams, WasmResults,
 };
-use wasmi_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::{
     chatbox::{chat_message, limit_chars, CHATBOX_INPUT, MAX_CODE_BYTES},
@@ -18,7 +18,8 @@ use crate::{
 };
 
 const INIT_TIME_LIMIT: Duration = Duration::from_millis(750);
-const RUN_TIME_LIMIT: Duration = Duration::from_millis(200);
+// Fuel limits guest CPU work. The wall deadline also allows for host scheduling delays.
+const RUN_TIME_LIMIT: Duration = Duration::from_millis(750);
 const INIT_FUEL: u64 = 30_000_000;
 const RUN_FUEL: u64 = 64_000_000;
 const JS_MEMORY: i32 = 8 * 1024 * 1024;
@@ -28,7 +29,7 @@ const WASM_MEMORY: usize = 24 * 1024 * 1024;
 const INPUT_CAPACITY: usize = 256;
 const WORD_BYTES: usize = size_of::<i32>();
 const SCRIPT_FILENAME: &str = "chatbox.js";
-const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_ERROR_BYTES: usize = 16 * 1024;
 const MAX_MESSAGES: usize = 32;
 const MAX_PARAMS: usize = 32;
 const MAX_TEXT_UNITS: usize = 8 * 1024;
@@ -51,7 +52,7 @@ impl SyntaxDiagnostic {
                 .filter(|part| !part.is_empty());
             let line = numbers.next()?.parse::<usize>().ok()?;
             let column = numbers.next().and_then(|value| value.parse().ok());
-            Some((line.saturating_sub(1).max(1), column))
+            Some((line.max(1), column))
         });
         let (line, column) = location.unwrap_or((1, None));
         Self {
@@ -62,21 +63,34 @@ impl SyntaxDiagnostic {
     }
 }
 
-static QUICKJS: LazyLock<Result<Module, wasmi::Error>> = LazyLock::new(|| {
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    config.compilation_mode(CompilationMode::Eager);
-    config.set_max_recursion_depth(512);
-    config.set_max_stack_height(1024 * 1024);
-    Module::new(
-        &Engine::new(&config),
-        &include_bytes!("../assets/chatbox-editor/quickjs.wasm")[..],
-    )
-});
+static QUICKJS: LazyLock<Result<Sandbox, wasmi::Error>> = LazyLock::new(Sandbox::new);
+
+struct Sandbox {
+    module: Module,
+    linker: Linker<Host>,
+}
+
+impl Sandbox {
+    fn new() -> Result<Self, wasmi::Error> {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        config.compilation_mode(CompilationMode::Eager);
+        config.set_max_recursion_depth(512);
+        config.set_max_stack_height(1024 * 1024);
+        let engine = Engine::new(&config);
+        let module = Module::new(
+            &engine,
+            &include_bytes!("../assets/chatbox-editor/quickjs.wasm")[..],
+        )?;
+        let mut linker = Linker::<Host>::new(&engine);
+        link_guest_imports(&mut linker)?;
+        Ok(Self { module, linker })
+    }
+}
 
 pub(crate) struct Script {
     source: Box<str>,
-    cached: Mutex<Option<Result<Vm, String>>>,
+    cached: Mutex<Option<Vm>>,
     failure: OnceLock<String>,
 }
 
@@ -108,8 +122,7 @@ mod tests {
                 return `${++calls}:${bpm}:${bpm_history.join(",")}`;
             }
         "#;
-        let first = Script::new(source);
-        first.prepare();
+        let first = Script::validate(source).unwrap();
         assert_eq!(
             chat_text(&first, 80, &[78, 79, 80]).unwrap(),
             "1:80:78,79,80"
@@ -141,6 +154,7 @@ mod tests {
 
     #[test]
     fn validation_reports_source_location_without_running_top_level_code() {
+        assert!(Script::validate("return 1;").is_err());
         let error = Script::validate("function render() {\n  const text = ;\n}")
             .err()
             .unwrap();
@@ -262,6 +276,7 @@ mod tests {
             ("function main() { Promise.reject('error'); }", "rejected a promise"),
             ("function main(ctx) { ctx.send_osc({path:'/out', params:[null]}); }", "finite number"),
             ("function main(ctx) { ctx.send_osc({path:'/out', params:[1e100]}); }", "number out of range"),
+            ("function main(ctx) { ctx.send_osc({path:'/out', params:['x'.repeat(9000)]}); }", "per-run message or text limit"),
             ("function main(ctx) { ctx.send_osc({path:'/avatar/parameters/BPM', params:[0]}); }", "BPM path is reserved"),
             ("function main(ctx) { for (let i=0; i<33; i++) ctx.send_osc({path:'/out', params:[]}); }", "per-run message or text limit"),
         ] {
@@ -273,15 +288,54 @@ mod tests {
     }
 
     #[test]
+    fn limited_wasi_keeps_clock_and_randomness_available() {
+        let script = Script::new(
+            "function main(ctx) {
+            ctx.send_osc({ path: '/ok', params: [Date.now() > 0, Math.random() >= 0] });
+        }",
+        );
+        assert_eq!(
+            run(&script, 82, &[]).unwrap()[0].args,
+            [OscType::Bool(true), OscType::Bool(true)]
+        );
+    }
+
+    #[test]
+    fn cancelling_a_running_script_releases_its_vm_without_pausing_the_source() {
+        let script = Script::validate(
+            "function main(ctx) {
+                if (ctx.bpm < 70) while (true) {}
+                ctx.send_osc({ path: '/ok', params: [ctx.bpm] });
+            }",
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| script.run_with_cancel(60, &[], "/bpm", cancel.clone()));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while script.cached.try_lock().is_ok() {
+                assert!(!worker.is_finished() && Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            cancel.cancel();
+            assert!(worker.join().unwrap().unwrap().is_empty());
+        });
+        assert!(script.cached.lock().unwrap().is_none());
+        assert!(script.failure().is_none());
+        assert_eq!(run(&script, 82, &[]).unwrap()[0].addr, "/ok");
+    }
+
+    #[test]
     #[ignore]
     fn measure_default_script() {
-        let script = Script::new(include_str!("chatbox_default.js"));
         let start = Instant::now();
-        script.prepare();
+        let script = Script::validate(include_str!("chatbox_default.js")).unwrap();
         let cold = start.elapsed();
         let start = Instant::now();
-        for bpm in (75..=175).cycle().take(1000) {
-            std::hint::black_box(run(&script, bpm, &[bpm - 2, bpm - 1, bpm]).unwrap());
+        for (index, bpm) in (75..=175).cycle().take(1000).enumerate() {
+            let result = run(&script, bpm, &[bpm - 2, bpm - 1, bpm])
+                .unwrap_or_else(|error| panic!("run {} failed: {error:#}", index + 1));
+            std::hint::black_box(result);
         }
         eprintln!(
             "Cold preparation: {cold:?}. Mean cached call: {:?}.",
@@ -299,20 +353,24 @@ impl Script {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn validate(source: &str) -> Result<Self> {
-        let compiled = Vm::compile(source)?;
+        Self::validate_with_cancel(source, CancellationToken::new())
+    }
+
+    pub(crate) fn validate_with_cancel(source: &str, cancel: CancellationToken) -> Result<Self> {
+        let mut compiled = Vm::compile(source, cancel)?;
+        compiled.store.data_mut().cancel = None;
         Ok(Self {
             source: source.into(),
-            cached: Mutex::new(Some(Ok(compiled))),
+            cached: Mutex::new(Some(compiled)),
             failure: OnceLock::new(),
         })
     }
 
-    pub(crate) fn prepare(&self) {
-        if let Ok(mut cached) = self.cached.lock() {
-            if self.failure().is_none() {
-                cached.get_or_insert_with(|| self.compile());
-            }
+    pub(crate) fn release_idle_vm(&self) {
+        if let Ok(mut cached) = self.cached.try_lock() {
+            cached.take();
         }
     }
 
@@ -321,10 +379,21 @@ impl Script {
     }
 
     pub(crate) fn pause(&self, error: String) {
-        let _ = self.failure.set(error);
+        let _ = self.failure.set(bound_error_text(error));
     }
 
+    #[cfg(test)]
     pub(crate) fn run(&self, bpm: u16, history: &[u16], bpm_path: &str) -> Result<Vec<OscMessage>> {
+        self.run_with_cancel(bpm, history, bpm_path, CancellationToken::new())
+    }
+
+    pub(crate) fn run_with_cancel(
+        &self,
+        bpm: u16,
+        history: &[u16],
+        bpm_path: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<OscMessage>> {
         let mut cached = self
             .cached
             .lock()
@@ -333,16 +402,28 @@ impl Script {
             return Ok(Vec::new());
         }
         let result: Result<_> = (|| {
-            let mut vm = cached
-                .take()
-                .unwrap_or_else(|| self.compile())
-                .map_err(|error| anyhow!("{error}"))?;
+            ensure!(!cancel.is_cancelled(), "JavaScript execution cancelled");
+            let mut vm = match cached.take() {
+                Some(vm) => vm,
+                None => Vm::compile(&self.source, cancel.clone())?,
+            };
+            vm.store.data_mut().cancel = Some(cancel.clone());
             vm.start()?;
+            ensure!(!cancel.is_cancelled(), "JavaScript execution cancelled");
             let messages = vm.run(bpm, history, bpm_path)?;
             vm.check_retained_memory()?;
-            *cached = Some(Ok(vm));
+            ensure!(
+                !vm.store.data().interrupted(),
+                "JavaScript execution timed out"
+            );
+            vm.store.data_mut().cancel = None;
+            *cached = Some(vm);
             Ok(messages)
         })();
+        if cancel.is_cancelled() {
+            cached.take();
+            return Ok(Vec::new());
+        }
         if let Err(error) = result {
             let error = if error
                 .downcast_ref::<wasmi::Error>()
@@ -358,17 +439,104 @@ impl Script {
         }
         result
     }
-
-    fn compile(&self) -> Result<Vm, String> {
-        Vm::compile(&self.source).map_err(|error| format!("{error:#}"))
-    }
 }
 
 struct Host {
-    wasi: WasiCtx,
     limits: StoreLimits,
     deadline: Instant,
     promise_rejected: bool,
+    cancel: Option<CancellationToken>,
+}
+
+impl Host {
+    fn interrupted(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || Instant::now() >= self.deadline
+    }
+}
+
+fn link_guest_imports(linker: &mut Linker<Host>) -> Result<(), wasmi::Error> {
+    const WASI: &str = "wasi_snapshot_preview1";
+    const BAD_FD: i32 = 8;
+    const FAULT: i32 = 21;
+    const INVALID: i32 = 28;
+    const IO: i32 = 29;
+    static MONOTONIC_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    // The bundled module needs a clock and random bytes. Descriptor imports have
+    // no backing descriptors, and no filesystem, environment or network imports are linked.
+    linker.func_wrap(WASI, "fd_close", |_: i32| BAD_FD)?;
+    linker.func_wrap(WASI, "fd_fdstat_get", |_: i32, _: i32| BAD_FD)?;
+    linker.func_wrap(WASI, "fd_seek", |_: i32, _: i64, _: i32, _: i32| BAD_FD)?;
+    linker.func_wrap(WASI, "fd_write", |_: i32, _: i32, _: i32, _: i32| BAD_FD)?;
+    linker.func_wrap(
+        WASI,
+        "clock_time_get",
+        |mut caller: Caller<'_, Host>, id: i32, _: i64, ptr: u32| {
+            let elapsed = match id {
+                0 => SystemTime::now().duration_since(UNIX_EPOCH).ok(),
+                1 => Some(MONOTONIC_ORIGIN.elapsed()),
+                _ => return INVALID,
+            };
+            let Some(nanos) = elapsed.and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+            else {
+                return IO;
+            };
+            let Some(memory) = caller
+                .get_export("memory")
+                .and_then(|export| export.into_memory())
+            else {
+                return FAULT;
+            };
+            memory
+                .write(&mut caller, ptr as usize, &nanos.to_le_bytes())
+                .map_or(FAULT, |()| 0)
+        },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "random_get",
+        |mut caller: Caller<'_, Host>, ptr: u32, len: u32| {
+            if len > 4096 {
+                return INVALID;
+            }
+            let Some(memory) = caller
+                .get_export("memory")
+                .and_then(|export| export.into_memory())
+            else {
+                return FAULT;
+            };
+            let start = ptr as usize;
+            let Some(bytes) = start
+                .checked_add(len as usize)
+                .and_then(|end| memory.data_mut(&mut caller).get_mut(start..end))
+            else {
+                return FAULT;
+            };
+            getrandom::fill(bytes).map_or(IO, |()| 0)
+        },
+    )?;
+    linker.func_wrap("env", "host_interrupt", |caller: Caller<'_, Host>| {
+        i32::from(caller.data().interrupted())
+    })?;
+    linker.func_wrap("env", "host_get_timezone_offset", |_: i32, _: i32| 0_i32)?;
+    linker.func_wrap("env", "host_module_normalize", |_: i32, _: i32| 0_i32)?;
+    linker.func_wrap("env", "host_module_load", |_: i32, _: i32| 0_i32)?;
+    linker.func_wrap(
+        "env",
+        "host_call",
+        |_: i32, _: i32, _: i32, _: i32, _: i32| 0_i32,
+    )?;
+    linker.func_wrap(
+        "env",
+        "host_promise_rejection",
+        |mut caller: Caller<'_, Host>, _: i32, _: i32, _: i32| {
+            caller.data_mut().promise_rejected = true;
+        },
+    )?;
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -388,7 +556,7 @@ struct Vm {
 }
 
 impl Vm {
-    fn compile(source: &str) -> Result<Self> {
+    fn compile(source: &str, cancel: CancellationToken) -> Result<Self> {
         ensure!(!source.trim().is_empty(), "JavaScript source is empty");
         ensure!(
             source.len() <= MAX_CODE_BYTES,
@@ -398,42 +566,24 @@ impl Vm {
             !source.contains('\0'),
             "JavaScript source contains a null character"
         );
-        let module = QUICKJS.as_ref().map_err(|error| anyhow!("{error}"))?;
-        let mut linker = Linker::<Host>::new(module.engine());
-        // No inherited environment, host paths, streams, or networking.
-        wasmi_wasi::add_to_linker(&mut linker, |host| &mut host.wasi)?;
-        linker.func_wrap("env", "host_interrupt", |caller: Caller<'_, Host>| {
-            i32::from(Instant::now() >= caller.data().deadline)
-        })?;
-        linker.func_wrap("env", "host_get_timezone_offset", |_: i32, _: i32| 0_i32)?;
-        linker.func_wrap("env", "host_module_normalize", |_: i32, _: i32| 0_i32)?;
-        linker.func_wrap("env", "host_module_load", |_: i32, _: i32| 0_i32)?;
-        linker.func_wrap(
-            "env",
-            "host_call",
-            |_: i32, _: i32, _: i32, _: i32, _: i32| 0_i32,
-        )?;
-        linker.func_wrap(
-            "env",
-            "host_promise_rejection",
-            |mut caller: Caller<'_, Host>, _: i32, _: i32, _: i32| {
-                caller.data_mut().promise_rejected = true;
-            },
-        )?;
-
+        ensure!(!cancel.is_cancelled(), "JavaScript compilation cancelled");
+        let sandbox = QUICKJS.as_ref().map_err(|error| anyhow!("{error}"))?;
+        ensure!(!cancel.is_cancelled(), "JavaScript compilation cancelled");
         let host = Host {
-            wasi: WasiCtxBuilder::new().build(),
             limits: StoreLimitsBuilder::new()
                 .memory_size(WASM_MEMORY)
                 .instances(1)
                 .build(),
             deadline: Instant::now() + INIT_TIME_LIMIT,
             promise_rejected: false,
+            cancel: Some(cancel),
         };
-        let mut store = Store::new(module.engine(), host);
+        let mut store = Store::new(sandbox.module.engine(), host);
         store.limiter(|host| &mut host.limits);
         store.set_fuel(INIT_FUEL)?;
-        let instance = linker.instantiate_and_start(&mut store, module)?;
+        let instance = sandbox
+            .linker
+            .instantiate_and_start(&mut store, &sandbox.module)?;
         let memory = instance
             .get_memory(&store, "memory")
             .context("Missing QuickJS memory")?;
@@ -460,17 +610,13 @@ impl Vm {
         ensure!(vm.scratch > 0, "QuickJS memory allocation failed");
         vm.store.data_mut().deadline = Instant::now() + INIT_TIME_LIMIT;
 
-        // The loader and bridge have separate scopes. All values crossing
-        // the WASM boundary are strings, and the guest holds no host callback.
-        let bridge = include_str!("chatbox_bridge.js");
-        let script = format!(
-            "(function(load, bridge) {{ return bridge(load, {MAX_MESSAGES}, {MAX_PARAMS}, {MAX_TEXT_UNITS}); }})(function() {{\n{source}\n;return {{ __proto__: null, main: typeof main === 'undefined' ? undefined : main, render: typeof render === 'undefined' ? undefined : render }};\n}}, {bridge})"
-        );
-        let code = vm.write(script.as_bytes())?;
+        // Compile the source as a standalone script. Only bytecode produced by
+        // this QuickJS instance is ever passed to the bytecode loader.
+        let code = vm.write(source.as_bytes())?;
         let name = vm.write(SCRIPT_FILENAME.as_bytes())?;
         let bytecode: i32 = vm.call(
             "qjs_compile",
-            (code, script.len() as i32, name, 0_i32, 1_i32, vm.scratch),
+            (code, source.len() as i32, name, 0_i32, 1_i32, vm.scratch),
         )?;
         vm.call::<_, ()>("wasm_free", name)?;
         vm.call::<_, ()>("wasm_free", code)?;
@@ -489,8 +635,22 @@ impl Vm {
         };
         self.store.set_fuel(INIT_FUEL)?;
         self.store.data_mut().deadline = Instant::now() + INIT_TIME_LIMIT;
+        let bridge = include_str!("chatbox_bridge.js");
+        let bootstrap = format!("{bridge}({MAX_MESSAGES}, {MAX_PARAMS}, {MAX_TEXT_UNITS})");
+        let code = self.write(bootstrap.as_bytes())?;
+        let name = self.write(b"osc-bridge.js")?;
+        let factory: i32 = self.call("qjs_eval", (code, bootstrap.len() as i32, name, 0_i32))?;
+        self.call::<_, ()>("wasm_free", name)?;
+        self.call::<_, ()>("wasm_free", code)?;
+        self.check_exception(factory)?;
+
+        // The bridge captures guest intrinsics before evaluating any user code.
         let value = self.call("qjs_eval_bytecode", (bytecode, len))?;
         self.call::<_, ()>("wasm_free", bytecode)?;
+        self.check_exception(value)?;
+        self.call::<_, ()>("qjs_free_value", value)?;
+        let value = self.call("qjs_call", (factory, self.undefined, 0_i32, 0_i32))?;
+        self.call::<_, ()>("qjs_free_value", factory)?;
         self.check_exception(value)?;
         ensure!(
             self.call::<_, i32>("qjs_is_function", value)? != 0,
@@ -581,7 +741,7 @@ impl Vm {
     fn take_exception(&mut self) -> Result<anyhow::Error> {
         let exception: i32 = self.call("qjs_get_exception", ())?;
         ensure!(exception != 0, "JavaScript raised an exception");
-        let expired = Instant::now() >= self.store.data().deadline;
+        let expired = self.store.data().interrupted();
         // Error access stays inside the guest and its original fuel and
         // deadline, including if a script supplies a getter or Proxy.
         let description = if expired {
@@ -590,11 +750,11 @@ impl Vm {
             self.describe_exception(exception)
         };
         self.call::<_, ()>("qjs_free_value", exception)?;
-        if Instant::now() >= self.store.data().deadline {
+        if self.store.data().interrupted() {
             return Ok(anyhow!("JavaScript execution timed out"));
         }
         match description {
-            Ok(text) if !text.is_empty() => Ok(anyhow!("{text}")),
+            Ok(text) if !text.is_empty() => Ok(anyhow!("{}", bound_error_text(text))),
             Err(error) if error.is::<wasmi::Error>() => Err(error),
             _ => Ok(anyhow!("JavaScript raised an exception")),
         }
@@ -657,6 +817,7 @@ impl Vm {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ScriptMessage {
     path: String,
     params: Vec<ScriptParam>,
@@ -671,6 +832,10 @@ enum ScriptParam {
 }
 
 fn decode_messages(bytes: &[u8], bpm_path: &str) -> Result<Vec<OscMessage>> {
+    ensure!(
+        bytes.len() <= MAX_BATCH_BYTES,
+        "JavaScript OSC output exceeds the batch limit"
+    );
     if let Some(text) = bytes.strip_prefix(b"L") {
         ensure!(
             CHATBOX_INPUT != bpm_path,
@@ -684,10 +849,6 @@ fn decode_messages(bytes: &[u8], bpm_path: &str) -> Result<Vec<OscMessage>> {
         }));
         return Ok(vec![chat_message(text)]);
     }
-    ensure!(
-        bytes.len() <= MAX_BATCH_BYTES,
-        "JavaScript OSC output exceeds the batch limit"
-    );
     let messages: Vec<ScriptMessage> =
         serde_json::from_slice(bytes).context("Invalid JavaScript OSC output")?;
     ensure!(
@@ -768,6 +929,18 @@ impl ScriptMessage {
 fn error_text(bytes: &[u8]) -> String {
     let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_ERROR_BYTES)]).into_owned();
     if bytes.len() > MAX_ERROR_BYTES {
+        text.push('…');
+    }
+    text
+}
+
+fn bound_error_text(mut text: String) -> String {
+    if text.len() > MAX_ERROR_BYTES {
+        let mut end = MAX_ERROR_BYTES - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         text.push('…');
     }
     text

@@ -57,7 +57,7 @@ function diagnosticMessage(message) {
   return [message.messageText, ...(message.next ?? []).map(diagnosticMessage)].join("\n");
 }
 
-function openSession({ id, code, enabled, dark }) {
+function openSession({ id, code, tooLong, enabled, dark }) {
   const container = document.createElement("div");
   container.style.height = "100%";
   root.append(container);
@@ -105,14 +105,29 @@ function openSession({ id, code, enabled, dark }) {
   installNavigationInput(container, view, input.signal);
 
   const encoder = new TextEncoder();
+  let acceptedCode = code;
+  let rejectedEdit = tooLong;
+  let undoUnits = 0;
+  let resettingModel = false;
   let diagnosticTimer;
   let diagnosing = false;
   let queuedDiagnostic = false;
 
   function read() {
-    if (model.getValueLength() > maxCodeBytes) return { tooLong: true };
-    const code = model.getValue();
-    return encoder.encode(code).byteLength > maxCodeBytes ? { tooLong: true } : { code };
+    return rejectedEdit ? { tooLong: true } : { code: acceptedCode };
+  }
+
+  function resetModel(text) {
+    const selections = view.getSelections();
+    resettingModel = true;
+    try {
+      // setValue releases Monaco's undo and redo history for this model.
+      model.setValue(text);
+      if (selections?.length) view.setSelections(selections);
+      undoUnits = 0;
+    } finally {
+      resettingModel = false;
+    }
   }
 
   function scheduleDiagnostics() {
@@ -144,7 +159,7 @@ function openSession({ id, code, enabled, dark }) {
       const problems = syntax.length ? syntax : await worker.getSemanticDiagnostics(uri);
       if (!isCurrent()) return;
 
-      const markers = problems.map(({ start = 0, length = 0, messageText }) => ({
+      const markers = problems.slice(0, 100).map(({ start = 0, length = 0, messageText }) => ({
         ...Range.fromPositions(model.getPositionAt(start), model.getPositionAt(start + length)),
         message: diagnosticMessage(messageText),
         severity: MarkerSeverity.Error,
@@ -172,17 +187,37 @@ function openSession({ id, code, enabled, dark }) {
   }
 
   const layoutChanged = view.onDidLayoutChange(revealDiagnostic);
-  const contentChanged = model.onDidChangeContent(() => {
+  function showLengthError() {
+    editor.setModelMarkers(model, saveDiagnostics, rejectedEdit ? [{
+      ...new Range(1, 1, 1, 1),
+      message: `JavaScript source exceeds ${maxCodeBytes / 1024} KiB.`,
+      severity: MarkerSeverity.Error,
+    }] : []);
+  }
+  const contentChanged = model.onDidChangeContent((event) => {
+    if (resettingModel) return;
+    const text = model.getValueLength() <= maxCodeBytes ? model.getValue() : null;
+    rejectedEdit = text === null || encoder.encode(text).byteLength > maxCodeBytes;
+    if (rejectedEdit) {
+      resetModel(acceptedCode);
+    } else {
+      acceptedCode = text;
+      for (const change of event.changes) {
+        undoUnits += change.rangeLength + change.text.length + 32;
+      }
+      if (undoUnits > maxCodeBytes * 16) resetModel(acceptedCode);
+    }
     const width = lineNumberWidth();
     if (lineNumbersMinChars !== width) {
       lineNumbersMinChars = width;
       view.updateOptions({ lineNumbersMinChars });
     }
     pendingReveal = undefined;
-    editor.setModelMarkers(model, saveDiagnostics, []);
+    showLengthError();
     scheduleDiagnostics();
   });
 
+  showLengthError();
   scheduleDiagnostics();
   return {
     id,
@@ -206,7 +241,7 @@ function openSession({ id, code, enabled, dark }) {
       javascriptDefaults.setCompilerOptions(javascriptDefaults.getCompilerOptions());
     },
     showSyntaxError({ line, column, message }) {
-      // The QuickJS wrapper can report EOF on a line past the end of the script.
+      // QuickJS can report EOF on a line past the end of the script.
       let lineNumber = Math.min(line, model.getLineCount());
       while (lineNumber > 1 && !model.getLineContent(lineNumber).trim()) lineNumber--;
       const lastColumn = model.getLineLastNonWhitespaceColumn(lineNumber);

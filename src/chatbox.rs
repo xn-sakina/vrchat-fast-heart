@@ -8,6 +8,7 @@ use handlebars::{template::TemplateElement, Handlebars, RenderError, Template};
 use rosc::{OscMessage, OscType};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
 use crate::{chatbox_script::Script, heart_rate::HeartRateSnapshot};
@@ -59,12 +60,17 @@ impl Default for ChatboxSettings {
 impl ChatboxSettings {
     pub(crate) fn script(&self) -> Script {
         let script = Script::new(&self.code);
-        if let Some(paused) = &self.paused_code {
-            if paused.source == self.code {
-                script.pause(paused.error.clone());
-            }
+        if let Some(error) = self.script_failure() {
+            script.pause(error.to_owned());
         }
         script
+    }
+
+    pub(crate) fn script_failure(&self) -> Option<&str> {
+        self.paused_code
+            .as_ref()
+            .filter(|paused| paused.source == self.code)
+            .map(|paused| paused.error.as_str())
     }
 
     pub(crate) fn remember_script_failure(&mut self, error: Option<&str>) {
@@ -98,43 +104,26 @@ impl ChatboxProgram {
         })
     }
 
-    pub(crate) fn prepare(&self, runtime: &tokio::runtime::Runtime) {
+    pub(crate) fn release_idle_vm(&self) {
         if let Self::Code(script) = self {
-            let script = Arc::downgrade(script);
-            runtime.spawn_blocking(move || {
-                if let Some(script) = script.upgrade() {
-                    script.prepare();
-                }
-            });
+            script.release_idle_vm();
         }
     }
 
-    pub(crate) async fn messages(
+    pub(crate) fn messages(
         &self,
         bpm: NonZeroU16,
         snapshot: HeartRateSnapshot,
         bpm_path: &str,
+        cancel: CancellationToken,
     ) -> anyhow::Result<Vec<OscMessage>> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         match self {
             Self::Template(template) => Ok(vec![chat_message(template.render(bpm)?)]),
             Self::Code(script) => {
-                if script.failure().is_some() {
-                    return Ok(Vec::new());
-                }
-                let worker = Arc::clone(script);
-                let bpm_path = bpm_path.to_owned();
-                match tokio::task::spawn_blocking(move || {
-                    worker.run(bpm.get(), snapshot.bpm_history(), &bpm_path)
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let error = anyhow::Error::from(error);
-                        script.pause(format!("{error:#}"));
-                        Err(error)
-                    }
-                }
+                script.run_with_cancel(bpm.get(), snapshot.bpm_history(), bpm_path, cancel)
             }
         }
     }

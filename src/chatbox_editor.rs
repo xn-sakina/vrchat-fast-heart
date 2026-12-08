@@ -769,11 +769,13 @@ async fn validate_code(
     code: String,
 ) -> Result<Script, SaveCodeError> {
     let guard = slot.lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     // On macOS, GPUI's GCD worker stack can overflow during cold WASM translation.
     runtime
         .spawn_blocking(move || {
             let _guard = guard;
-            Script::validate(&code)
+            Script::validate_with_cancel(&code, cancel)
                 .map_err(|error| SaveCodeError::Syntax(SyntaxDiagnostic::from_error(&error)))
         })
         .await

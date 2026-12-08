@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{px, AppContext as _, Context, Entity, ScrollHandle, UniformListScrollHandle, Window};
@@ -137,10 +137,6 @@ pub enum AppEvent {
         target: String,
     },
     OscBatchSendFailed(String),
-    ChatboxCodeFailed {
-        script: Weak<Script>,
-        error: String,
-    },
     Log(LogLevel, String),
 }
 
@@ -337,9 +333,6 @@ impl FastHeartApp {
         let (osc_debug_tx, _osc_debug_rx) = watch::channel(false);
         let chatbox_script = Arc::new(settings.chatbox.script());
         let chatbox_program = ChatboxProgram::from_settings(&settings.chatbox, &chatbox_script);
-        if let Some(program) = &chatbox_program {
-            program.prepare(&runtime);
-        }
         let (chatbox_tx, _) = watch::channel(chatbox_program);
         let shutdown = CancellationToken::new();
 
@@ -519,11 +512,40 @@ impl FastHeartApp {
                 AppEvent::OscBatchSent { .. }
                     | AppEvent::OscBatchSendFailed(_)
                     | AppEvent::ConfigSaved(_)
-                    | AppEvent::ChatboxCodeFailed { .. }
             );
             self.apply_event(event);
         }
-        modal_changed
+        self.sync_script_failure() || modal_changed
+    }
+
+    fn sync_script_failure(&mut self) -> bool {
+        let Some(error) = self.chatbox_script.failure() else {
+            return false;
+        };
+        if self.state.settings.chatbox.script_failure() == Some(error) {
+            return false;
+        }
+        let summary: String = error
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(256)
+            .collect();
+        self.state
+            .settings
+            .chatbox
+            .remember_script_failure(Some(error));
+        self.persist_live_settings();
+        self.push_log(
+            LogLevel::Warn,
+            i18n::tf(
+                self.lang(),
+                i18n::keys::CHATBOX_SEND_FAILED,
+                &[("error", summary)],
+            ),
+        );
+        true
     }
 
     fn apply_event(&mut self, event: AppEvent) {
@@ -824,23 +846,6 @@ impl FastHeartApp {
                 self.batch_osc_feedback = Some(BatchOscFeedback::Error(message.clone()));
                 self.push_log(LogLevel::Error, message);
             }
-            AppEvent::ChatboxCodeFailed { script, error } => {
-                if Weak::ptr_eq(&script, &Arc::downgrade(&self.chatbox_script)) {
-                    self.state
-                        .settings
-                        .chatbox
-                        .remember_script_failure(Some(&error));
-                    self.persist_live_settings();
-                    self.push_log(
-                        LogLevel::Warn,
-                        i18n::tf(
-                            self.lang(),
-                            i18n::keys::CHATBOX_SEND_FAILED,
-                            &[("error", error.lines().next().unwrap_or_default().to_owned())],
-                        ),
-                    );
-                }
-            }
             AppEvent::Log(level, message) => {
                 self.push_log(level, message);
             }
@@ -980,13 +985,32 @@ impl FastHeartApp {
     }
 
     pub(crate) fn save_chatbox(&mut self, mut settings: ChatboxSettings, compiled: Option<Script>) {
-        if settings.code != self.state.settings.chatbox.code {
-            let compiled = compiled.filter(|_| settings.enabled && settings.code_mode);
-            self.chatbox_script = Arc::new(compiled.unwrap_or_else(|| Script::new(&settings.code)));
+        let previous = &self.state.settings.chatbox;
+        let code_changed = settings.code != previous.code;
+        let code_active = settings.enabled && settings.code_mode;
+        let was_active = previous.enabled && previous.code_mode;
+        if code_changed || code_active != was_active {
+            settings.remember_script_failure(if code_changed {
+                None
+            } else {
+                self.chatbox_script.failure()
+            });
+            let script = if code_active && settings.paused_code.is_none() {
+                compiled.unwrap_or_else(|| settings.script())
+            } else {
+                settings.script()
+            };
+            self.chatbox_script = Arc::new(script);
         }
         settings.remember_script_failure(self.chatbox_script.failure());
-        let program = ChatboxProgram::from_settings(&settings, &self.chatbox_script);
-        self.chatbox_tx.send_replace(program);
+        if code_active != was_active
+            || (code_active && code_changed)
+            || (!code_active
+                && (settings.enabled != previous.enabled || settings.template != previous.template))
+        {
+            let program = ChatboxProgram::from_settings(&settings, &self.chatbox_script);
+            self.chatbox_tx.send_replace(program);
+        }
         self.state.settings.chatbox = settings;
         self.persist_live_settings();
     }

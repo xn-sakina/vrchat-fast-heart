@@ -32,15 +32,12 @@ const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 const IPC_ORIGIN: &str = "http://chatbox-editor.localhost";
 #[cfg(not(target_os = "windows"))]
 const IPC_ORIGIN: &str = EDITOR_ORIGIN;
-const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = MAX_CODE_BYTES;
 const MAX_IPC_BYTES: usize = MAX_CLIPBOARD_BYTES * 6 + 256;
 const CLIPBOARD_QUEUE_SIZE: usize = 8;
 const IPC_REQUESTS_PER_SECOND: u8 = 32;
 const MAX_SOURCE_REPLY_BYTES: usize = MAX_CODE_BYTES * 6 + 64;
-const HTML: &str = r#"<!doctype html>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-editor' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+const HTML: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/editor.css">
 <style>
   html, body, #editor { height: 100%; margin: 0; overflow: hidden; }
@@ -48,7 +45,7 @@ const HTML: &str = r#"<!doctype html>
   #editor .margin-view-overlays .line-numbers { margin-left: 3px; }
 </style>
 <div id="editor"></div>
-<script nonce="editor" type="application/json" id="settings">"#;
+<script type="application/json" id="settings">"#;
 
 struct ClipboardSession {
     id: u32,
@@ -76,6 +73,7 @@ impl WebCodeEditor {
         let active_clipboard = Rc::new(RefCell::new(None::<ClipboardSession>));
         let clipboard = active_clipboard.clone();
         let ipc_token = uuid::Uuid::new_v4().to_string();
+        let nonce = uuid::Uuid::new_v4().to_string();
         let ipc_budget = Cell::new((Instant::now(), 0));
         let encoded = serde_json::json!({
             "maxCodeBytes": MAX_CODE_BYTES,
@@ -87,7 +85,10 @@ impl WebCodeEditor {
         .to_string()
         .replace('<', "\\u003c");
         let html = format!(
-            "{HTML}{encoded}</script><script nonce=\"editor\" src=\"/editor.js\" defer></script>"
+            r#"<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src data:; img-src data:; worker-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+{HTML}{encoded}</script><script nonce="{nonce}" src="/editor.js" defer></script>"#
         )
         .into_bytes();
         let builder = WebViewBuilder::new()
@@ -117,6 +118,7 @@ impl WebCodeEditor {
             .with_hotkeys_zoom(false)
             .with_navigation_handler(|url| is_editor_url(&url))
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_download_started_handler(|_, _| false)
             .with_ipc_handler(move |request| {
                 if !is_editor_url(&request.uri().to_string()) || !admit_request(&ipc_budget) {
                     return;
@@ -171,9 +173,15 @@ impl WebCodeEditor {
         anyhow::ensure!(self.clipboard.borrow().is_none(), "OSC editor already open");
         let id = self.next_session.get().wrapping_add(1);
         self.next_session.set(id);
+        let too_long = source.len() > MAX_CODE_BYTES;
+        let mut end = source.len().min(MAX_CODE_BYTES);
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
         let arguments = serde_json::json!({
             "id": id,
-            "code": source,
+            "code": &source[..end],
+            "tooLong": too_long,
             "enabled": enabled,
             "dark": cx.theme().is_dark(),
         });
@@ -311,6 +319,10 @@ fn editor_response(path: &str, html: &[u8]) -> Response<Cow<'static, [u8]>> {
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer")
+        .header(
+            "Permissions-Policy",
+            "clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()",
+        )
         .body(body)
         .unwrap()
 }
