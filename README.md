@@ -16,7 +16,9 @@ Download the file for your system, open it, pick your heart rate device, and sta
 
 VRChat Fast Heart connects to a Bluetooth heart rate device, reads your live heart rate, and sends it to a VRChat avatar parameter over OSC.
 
-That means your avatar can use the heart rate value in Unity, for example through a heart rate display prefab. The default OSC path is:
+That means your avatar can use the heart rate value in Unity, for example through a heart rate display prefab. You can find one on BOOTH or build your own.
+
+The app sends heart rate to this OSC path by default.
 
 ```text
 /avatar/parameters/HeartRate
@@ -32,13 +34,9 @@ VRChat Fast Heart is built for people who just want heart rate in VRChat without
 
 It is a tiny desktop app, ships as a single file, and focuses only on reporting heart rate to OSC. It supports English and Chinese, and builds are available for macOS and Windows.
 
-## What It Is Not
+## More Ways to Share
 
-This app does not send your heart rate as VRChat chat messages.
-
-It reports heart rate to an avatar parameter. To show the value on your avatar, your avatar needs a feature that reads that parameter and displays it. This project does not include a Unity prefab. You can find heart rate display prefabs on sites like BOOTH, or you can build your own.
-
-Showing heart rate through chat can look fun at first, but it is usually not the best long term setup. A persistent chat box can block the view, some players may find it distracting, and people need to look at the chat area to see the value. Showing heart rate directly on your avatar is cleaner, more focused, and fits the VRChat experience better.
+You can also send a chat message with your heart rate in VRChat. If you want more control, you can customize the message with code.
 
 ## Device Support
 
@@ -47,17 +45,15 @@ This app works with standard Bluetooth heart rate devices that use the official 
 Recommended devices include:
 
 * Heart rate straps from brands like Polar, CooSpo, Garmin, etc.
-* Fitness bands with standard heart rate broadcast support, such as some Huawei bands, etc.
+* Fitness bands with standard heart rate broadcast support, such as the Google Fitbit Air.
 
 In general, heart rate straps are the best choice if you want fast and stable live data.
 
-## Use Case
+## Setup Options
 
-You do not have to run VRChat Fast Heart on the same PC that runs VRChat.
+You'll usually run VRChat Fast Heart and VRChat on the same computer with Bluetooth. If Bluetooth is weak or unavailable, or you'd rather keep the apps separate, run VRChat Fast Heart on another computer, such as a laptop or a Mac. Connect your heart rate device to that computer. VRChat Fast Heart can then send your heart rate to VRChat over your local network.
 
-If your gaming PC has weak Bluetooth, no Bluetooth support, or a missing external motherboard antenna, you can run this app on another device, such as a laptop or MacBook. Connect the heart rate device there, then send OSC to your gaming PC over the same local network.
-
-For a stable setup, give your gaming PC a fixed local IP address or a local network hostname in your router. Then set that address as the OSC host in VRChat Fast Heart.
+To keep the address stable, you can give your VRChat computer a fixed IP address in your router settings.
 
 ## Troubleshooting
 
