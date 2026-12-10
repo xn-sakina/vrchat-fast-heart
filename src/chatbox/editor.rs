@@ -34,6 +34,8 @@ use crate::chatbox::{
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
 use crate::i18n::{self, keys, Language};
 use crate::log_buffer::LogLevel;
+#[cfg(target_os = "windows")]
+use tokio::sync::watch;
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
 const TEXT_EDITOR_HEIGHT: f32 = 121.;
@@ -80,7 +82,7 @@ pub(crate) fn new_chatbox_input(
 
 enum EditorState {
     Idle,
-    Loading,
+    Loading(Option<Rc<WebCodeEditor>>),
     Ready(WebEditorSession),
     Failed,
 }
@@ -104,6 +106,8 @@ struct ChatboxDraft {
     code_editor_available: bool,
     code_editor: EditorState,
     editor_task: Option<Task<()>>,
+    #[cfg(target_os = "windows")]
+    editor_bounds: watch::Sender<gpui::Bounds<Pixels>>,
     save_task: Option<Task<()>>,
     saving_code: bool,
     code_feedback: Option<&'static str>,
@@ -146,6 +150,8 @@ impl ChatboxDraft {
             code_editor_available,
             code_editor: EditorState::Idle,
             editor_task: None,
+            #[cfg(target_os = "windows")]
+            editor_bounds: watch::channel(gpui::Bounds::default()).0,
             save_task: None,
             saving_code: false,
             code_feedback: None,
@@ -186,7 +192,7 @@ impl ChatboxDraft {
         if !self.code_editor_available
             || matches!(
                 self.code_editor,
-                EditorState::Loading | EditorState::Ready(_)
+                EditorState::Loading(_) | EditorState::Ready(_)
             )
         {
             return;
@@ -198,18 +204,41 @@ impl ChatboxDraft {
             cx.notify();
             return;
         }
-        let retry = matches!(self.code_editor, EditorState::Failed);
+        let retry =
+            cfg!(not(target_os = "windows")) && matches!(self.code_editor, EditorState::Failed);
         let load = app.update(cx, |app, cx| app.chatbox_web_editor(window, cx));
         let app = app.downgrade();
-        self.code_editor = EditorState::Loading;
+        self.code_editor = EditorState::Loading(None);
+        #[cfg(target_os = "windows")]
+        let mut bounds = {
+            self.editor_bounds.send_replace(gpui::Bounds::default());
+            self.editor_bounds.subscribe()
+        };
         cx.notify();
         self.editor_task = Some(cx.spawn_in(window, async move |draft, cx| {
             let host = match load.await {
-                Ok(host) => host
-                    .wait_until_ready(retry, cx)
-                    .await
-                    .map(|()| host)
-                    .map_err(Rc::new),
+                Ok(host) => {
+                    let result = async {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let bounds = *bounds
+                                .wait_for(|bounds| {
+                                    bounds.size.width > px(0.) && bounds.size.height > px(0.)
+                                })
+                                .await?;
+                            let placement = cx.update(|_, cx| {
+                                draft.update(cx, |draft, cx| {
+                                    draft.code_editor = EditorState::Loading(Some(host.clone()));
+                                    host.present(bounds, cx)
+                                })
+                            })??;
+                            placement?;
+                        }
+                        host.wait_until_ready(retry, cx).await
+                    }
+                    .await;
+                    result.map(|()| host).map_err(Rc::new)
+                }
                 Err(error) => Err(error),
             };
             let _ = cx.update(|window, cx| {
@@ -227,6 +256,7 @@ impl ChatboxDraft {
                                 cx.notify();
                             });
                         }
+                        draft.hide_pending_editor(cx);
                         draft.code_editor = EditorState::Failed;
                         cx.notify();
                     }
@@ -245,6 +275,7 @@ impl ChatboxDraft {
         {
             Ok(editor) => EditorState::Ready(editor),
             Err(error) => {
+                self.hide_pending_editor(cx);
                 tracing::warn!(%error, "Could not start the JavaScript editor session");
                 EditorState::Failed
             }
@@ -273,8 +304,18 @@ impl ChatboxDraft {
         }
     }
 
-    fn hide_code_editor(&self, cx: &mut App) {
-        if let Some(editor) = self.code_editor.ready() {
+    fn hide_pending_editor(&self, cx: &mut App) {
+        if let EditorState::Loading(Some(host)) = &self.code_editor {
+            host.hide(cx);
+        }
+    }
+
+    fn hide_code_editor(&mut self, cx: &mut App) {
+        if cfg!(target_os = "windows") && matches!(self.code_editor, EditorState::Loading(_)) {
+            self.hide_pending_editor(cx);
+            self.editor_task = None;
+            self.code_editor = EditorState::Idle;
+        } else if let Some(editor) = self.code_editor.ready() {
             editor.view().update(cx, |view, _| view.hide());
         }
     }
@@ -381,7 +422,7 @@ impl FastHeartApp {
             let editor_loading = code_mode
                 && matches!(
                     current.code_editor,
-                    EditorState::Idle | EditorState::Loading
+                    EditorState::Idle | EditorState::Loading(_)
                 );
             let editor_failed = code_mode && matches!(current.code_editor, EditorState::Failed);
             let theme = cx.theme();
@@ -480,6 +521,21 @@ impl FastHeartApp {
                             .cursor_not_allowed(),
                     )
                 });
+            #[cfg(target_os = "windows")]
+            let editor = editor.when(editor_loading, |element| {
+                let editor_bounds = current.editor_bounds.clone();
+                element.child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            editor_bounds.send_replace(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            });
+
             let status = h_flex()
                 .h(px(EDITOR_STATUS_HEIGHT))
                 .flex_none()
@@ -864,6 +920,7 @@ fn close_code_editor(draft: &Entity<ChatboxDraft>, cx: &mut App) {
         draft.saving_code = false;
         draft.editor_task = None;
         draft.save_task = None;
+        draft.hide_pending_editor(cx);
         if let EditorState::Ready(editor) =
             std::mem::replace(&mut draft.code_editor, EditorState::Idle)
         {

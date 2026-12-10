@@ -38,6 +38,7 @@ macro_rules! editor_asset {
         bytes as &'static [u8]
     }};
 }
+#[cfg(not(target_os = "windows"))]
 const EDITOR_ORIGIN: &str = "chatbox-editor://localhost";
 #[cfg(target_os = "windows")]
 const IPC_ORIGIN: &str = "http://chatbox-editor.localhost";
@@ -173,8 +174,9 @@ impl WebCodeEditor {
         let builder = WebViewBuilder::new_with_web_context(&mut web_context);
         #[cfg(not(target_os = "windows"))]
         let builder = WebViewBuilder::new();
+        #[cfg(not(target_os = "windows"))]
+        let builder = builder.with_url(format!("{EDITOR_ORIGIN}/"));
         let builder = builder
-            .with_url(format!("{EDITOR_ORIGIN}/"))
             .with_custom_protocol("chatbox-editor".into(), move |_, request| {
                 let uri = request.uri();
                 if request.method() != wry::http::Method::GET
@@ -249,6 +251,29 @@ impl WebCodeEditor {
             next_session: Cell::new(0),
             clipboard: active_clipboard,
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn present(&self, bounds: gpui::Bounds<gpui::Pixels>, cx: &App) -> Result<()> {
+        use wry::dpi::{LogicalPosition, LogicalSize};
+
+        let view = self.view.read(cx);
+        view.set_bounds(wry::Rect {
+            size: LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height))
+                .into(),
+            position: LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y))
+                .into(),
+        })?;
+        // WebView2 can stay blank if it first navigates while hidden.
+        view.set_visible(true)?;
+        if !*self.ready.borrow() {
+            wry::WebView::load_url(view, &format!("{IPC_ORIGIN}/"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hide(&self, cx: &mut App) {
+        self.view.update(cx, |view, _| view.hide());
     }
 
     pub(crate) async fn wait_until_ready(
