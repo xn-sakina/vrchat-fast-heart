@@ -197,8 +197,6 @@ jobs:
             "${release_flags[@]}" \
             --target "${GITHUB_SHA}" \
             --title "v${VERSION}" \
-            --notes "Release v${VERSION}
-
-          On Apple silicon Macs, open the DMG and drag VRChat Fast Heart into Applications." \
+            --notes "Release v${VERSION}" \
             "release-assets/vrchat-fast-heart-v${VERSION}.exe" \
             "release-assets/vrchat-fast-heart-v${VERSION}-macos-arm64.dmg"
