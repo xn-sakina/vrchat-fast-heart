@@ -118,26 +118,42 @@ jobs:
       - name: Build macOS app
         shell: bash
         run: |
-          # Build an app bundle with the release version embedded in the bundle name.
-          APP_PATH="${GITHUB_WORKSPACE}/dist/${APP_NAME}-v${VERSION}.app"
+          APP_PATH="${GITHUB_WORKSPACE}/dist/macos/VRChat Fast Heart.app"
           bash packaging/macos/package_app.sh "${APP_PATH}"
 
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_PATH}/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_PATH}/Contents/Info.plist"
 
-          # Ad-hoc sign the app so Gatekeeper does not treat the CI-built bundle as malformed.
+          # Sign the bundle after all content and metadata changes.
           xattr -cr "${APP_PATH}"
           codesign --force --deep --sign - --timestamp=none "${APP_PATH}"
-          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
-          # GitHub release assets cannot upload directories directly, so preserve the .app in a zip.
-          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "dist/${APP_NAME}-v${VERSION}.app.zip"
+      - name: Package and verify macOS disk image
+        shell: bash
+        run: |
+          DMG_ROOT="${GITHUB_WORKSPACE}/dist/macos"
+          DMG_PATH="${GITHUB_WORKSPACE}/dist/${APP_NAME}-v${VERSION}-macos-arm64.dmg"
+          ln -sfn /Applications "${DMG_ROOT}/Applications"
+          hdiutil create -srcfolder "${DMG_ROOT}" -volname "VRChat Fast Heart" -fs HFS+ -format UDZO -ov "${DMG_PATH}"
+
+          MOUNT_DIR="$(mktemp -d "${RUNNER_TEMP}/vrchat-fast-heart.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "${MOUNT_DIR}" "${DMG_PATH}"
+          trap 'hdiutil detach "${MOUNT_DIR}" && rmdir "${MOUNT_DIR}"' EXIT
+
+          APP_PATH="${MOUNT_DIR}/VRChat Fast Heart.app"
+          PLIST_PATH="${APP_PATH}/Contents/Info.plist"
+          plutil -lint "${PLIST_PATH}"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${PLIST_PATH}")"
+          test -x "${APP_PATH}/Contents/MacOS/${EXECUTABLE}"
+          lipo "${APP_PATH}/Contents/MacOS/${EXECUTABLE}" -verify_arch arm64
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+          test "$(readlink "${MOUNT_DIR}/Applications")" = /Applications
 
       - name: Upload macOS release asset
         uses: actions/upload-artifact@v4
         with:
           name: macos-release-asset
-          path: dist/vrchat-fast-heart-v${{ env.VERSION }}.app.zip
+          path: dist/vrchat-fast-heart-v${{ env.VERSION }}-macos-arm64.dmg
           if-no-files-found: error
 
   release:
@@ -181,6 +197,8 @@ jobs:
             "${release_flags[@]}" \
             --target "${GITHUB_SHA}" \
             --title "v${VERSION}" \
-            --notes "Release v${VERSION}" \
+            --notes "Release v${VERSION}
+
+          On Apple silicon Macs, open the DMG and drag VRChat Fast Heart into Applications." \
             "release-assets/vrchat-fast-heart-v${VERSION}.exe" \
-            "release-assets/vrchat-fast-heart-v${VERSION}.app.zip"
+            "release-assets/vrchat-fast-heart-v${VERSION}-macos-arm64.dmg"
