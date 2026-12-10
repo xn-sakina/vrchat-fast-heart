@@ -26,7 +26,7 @@ use gpui_component::{
 };
 
 use super::script::{Script, SyntaxDiagnostic};
-use super::web_editor::{WebCodeEditor, WebEditorSession};
+use super::web_editor::{WebCodeEditor, WebCodeEditorLoad, WebEditorSession};
 use crate::app::FastHeartApp;
 use crate::chatbox::{
     self, ChatTemplate, ChatboxSettings, ChatboxSyntax, HIGHLIGHT_QUERY, MAX_CODE_BYTES, MAX_LENGTH,
@@ -197,43 +197,24 @@ impl ChatboxDraft {
             cx.notify();
             return;
         }
-        let host = app.update(cx, |app, cx| app.chatbox_web_editor(window, cx));
-        let host = match host {
-            Ok(host) => host,
-            Err(error) => {
-                tracing::warn!(%error, "Could not load the JavaScript editor");
-                self.code_editor = EditorState::Failed;
-                cx.notify();
-                return;
-            }
-        };
-        let mut ready = host.ready();
-        if *ready.borrow() {
-            self.start_code_editor(&host, window, cx);
-            return;
-        }
-        // Retry the page in the cached native view if it failed to become ready.
-        if matches!(self.code_editor, EditorState::Failed) {
-            if let Err(error) = host.retry(cx) {
-                tracing::warn!(%error, "Could not reload the JavaScript editor");
-                return;
-            }
-        }
+        let retry = matches!(self.code_editor, EditorState::Failed);
+        let load = app.update(cx, |app, cx| app.chatbox_web_editor(window, cx));
         self.code_editor = EditorState::Loading;
         cx.notify();
-        let timeout = cx.background_executor().timer(Duration::from_secs(5));
         self.editor_task = Some(cx.spawn_in(window, async move |draft, cx| {
-            let receive = ready.wait_for(|ready| *ready);
-            pin_mut!(receive);
-            let ready = matches!(
-                futures::future::select(receive, timeout).await,
-                Either::Left((Ok(_), _))
-            );
+            let host = match load.await {
+                Ok(host) => host
+                    .wait_until_ready(retry, cx)
+                    .await
+                    .map(|()| host)
+                    .map_err(Rc::new),
+                Err(error) => Err(error),
+            };
             let _ = cx.update(|window, cx| {
-                let _ = draft.update(cx, |draft, cx| {
-                    if ready {
-                        draft.start_code_editor(&host, window, cx);
-                    } else {
+                let _ = draft.update(cx, |draft, cx| match host {
+                    Ok(host) => draft.start_code_editor(&host, window, cx),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not load the JavaScript editor");
                         draft.code_editor = EditorState::Failed;
                         cx.notify();
                     }
@@ -288,17 +269,19 @@ impl ChatboxDraft {
 }
 
 impl FastHeartApp {
-    fn chatbox_web_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> anyhow::Result<Rc<WebCodeEditor>> {
-        if let Some(editor) = self.chatbox_web_editor.as_ref() {
-            return Ok(editor.clone());
+    fn chatbox_web_editor(&mut self, window: &Window, cx: &App) -> WebCodeEditorLoad {
+        if self
+            .chatbox_web_editor
+            .as_ref()
+            .and_then(WebCodeEditorLoad::peek)
+            .is_some_and(Result::is_err)
+        {
+            self.chatbox_web_editor = None;
         }
-        let editor = Rc::new(WebCodeEditor::new(window, cx)?);
-        self.chatbox_web_editor = Some(editor.clone());
-        Ok(editor)
+        // The app retains the load when a modal closes while WebView2 is starting.
+        self.chatbox_web_editor
+            .get_or_insert_with(|| WebCodeEditor::load(window, cx))
+            .clone()
     }
 
     pub(crate) fn render_chatbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {

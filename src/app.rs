@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +14,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::ble::{self, BleCommand, ConnectedDevice, DiscoveredDevice};
-use crate::chatbox::{new_chatbox_input, ChatboxProgram, ChatboxSettings, Script, WebCodeEditor};
+use crate::chatbox::{
+    new_chatbox_input, ChatboxProgram, ChatboxSettings, Script, WebCodeEditorLoad,
+};
 use crate::config::{self, DraftSettings, Settings};
 use crate::heart_chart::{HeartRateHistoryPoint, HEART_RATE_HISTORY_LIMIT};
 use crate::heart_rate::HeartRateSnapshot;
@@ -284,7 +285,7 @@ pub struct FastHeartApp {
     pub(crate) path_input: Entity<InputState>,
     pub(crate) batch_osc_input: Entity<InputState>,
     pub(crate) next_chatbox_input: Option<Entity<InputState>>,
-    pub(crate) chatbox_web_editor: Option<Rc<WebCodeEditor>>,
+    pub(crate) chatbox_web_editor: Option<WebCodeEditorLoad>,
     pub(crate) chatbox_validation_slot: Arc<tokio::sync::Mutex<()>>,
     pub(crate) batch_osc_feedback: Option<BatchOscFeedback>,
     pub(crate) batch_osc_sending: bool,

@@ -19,7 +19,7 @@ use crate::heart_rate::HeartRateSnapshot;
 
 pub(crate) use editor::{new_chatbox_input, prepare_highlighting};
 pub(crate) use script::Script;
-pub(crate) use web_editor::WebCodeEditor;
+pub(crate) use web_editor::WebCodeEditorLoad;
 
 pub const MAX_LENGTH: usize = 144;
 pub(crate) const MAX_CODE_BYTES: usize = 32 * 1024;

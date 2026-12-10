@@ -6,12 +6,21 @@ use std::{
 };
 
 use anyhow::Result;
-use gpui::{App, AppContext as _, Entity, Focusable as _, Task, Window};
+use futures::{
+    future::{select, Either, Shared},
+    pin_mut, FutureExt as _,
+};
+use gpui::{App, AppContext as _, AsyncWindowContext, Entity, Focusable as _, Task, Window};
 use gpui_component::{webview::WebView, ActiveTheme as _};
 use tokio::sync::{mpsc, watch};
 use wry::{
     http::{Response, StatusCode},
     WebViewBuilder,
+};
+#[cfg(target_os = "windows")]
+use wry::{
+    raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle},
+    WebViewBuilderExtWindows as _,
 };
 #[cfg(compressed_editor_assets)]
 use {flate2::bufread::GzDecoder, std::io::Read as _};
@@ -52,6 +61,25 @@ struct ClipboardSession {
     requests: mpsc::Sender<ClipboardRequest>,
 }
 
+pub(crate) type WebCodeEditorLoad = Shared<Task<Result<Rc<WebCodeEditor>, Rc<anyhow::Error>>>>;
+
+#[cfg(target_os = "windows")]
+struct Win32EditorParent(Win32WindowHandle);
+
+#[cfg(target_os = "windows")]
+impl wry::raw_window_handle::HasWindowHandle for Win32EditorParent {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+
+        if unsafe { IsWindow(HWND(self.0.hwnd.get() as _)) }.as_bool() {
+            // SAFETY: The HWND is valid on the current thread and Wry copies it before yielding.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(self.0)) })
+        } else {
+            Err(HandleError::Unavailable)
+        }
+    }
+}
+
 pub(crate) struct WebCodeEditor {
     view: Entity<WebView>,
     ready: watch::Receiver<bool>,
@@ -82,9 +110,17 @@ impl WebCodeEditor {
         true
     }
 
-    pub(crate) fn new(window: &mut Window, cx: &mut App) -> Result<Self> {
-        let (ready, receive) = watch::channel(false);
+    pub(crate) fn load(window: &Window, cx: &App) -> WebCodeEditorLoad {
         let color = gpui::Rgba::from(cx.theme().background);
+        window
+            .spawn(cx, async move |cx| {
+                Self::new(color, cx).await.map(Rc::new).map_err(Rc::new)
+            })
+            .shared()
+    }
+
+    async fn new(color: gpui::Rgba, cx: &mut AsyncWindowContext) -> Result<Self> {
+        let (ready, receive) = watch::channel(false);
         let channel = |value: f32| (value * 255.).round() as u8;
         let active_clipboard = Rc::new(RefCell::new(None::<ClipboardSession>));
         let clipboard = active_clipboard.clone();
@@ -154,12 +190,29 @@ impl WebCodeEditor {
                 }
             });
         #[cfg(target_os = "windows")]
-        let builder = {
-            use wry::WebViewBuilderExtWindows as _;
-            builder.with_browser_accelerator_keys(false)
+        let view = {
+            use wry::raw_window_handle::HasWindowHandle;
+
+            let parent =
+                cx.update(
+                    |window, _| match HasWindowHandle::window_handle(window)?.as_raw() {
+                        RawWindowHandle::Win32(handle) => Ok(Win32EditorParent(handle)),
+                        _ => Err(HandleError::NotSupported),
+                    },
+                )??;
+            // Wry can pump Win32 messages while initializing IPC. Release GPUI's
+            // window and app borrows before creating WebView2.
+            let editor = builder
+                .with_browser_accelerator_keys(false)
+                .build_as_child_async(&parent)
+                .await?;
+            cx.update(|window, cx| cx.new(|cx| WebView::new(editor, window, cx)))?
         };
-        let editor = builder.build_as_child(window)?;
-        let view = cx.new(|cx| WebView::new(editor, window, cx));
+        #[cfg(not(target_os = "windows"))]
+        let view = cx.update(|window, cx| {
+            let editor = builder.build_as_child(window)?;
+            Ok::<_, wry::Error>(cx.new(|cx| WebView::new(editor, window, cx)))
+        })??;
         Ok(Self {
             view,
             ready: receive,
@@ -168,13 +221,26 @@ impl WebCodeEditor {
         })
     }
 
-    pub(crate) fn ready(&self) -> watch::Receiver<bool> {
-        self.ready.clone()
-    }
-
-    pub(crate) fn retry(&self, cx: &App) -> Result<()> {
-        if !*self.ready.borrow() {
-            self.view.read(cx).reload()?;
+    pub(crate) async fn wait_until_ready(
+        &self,
+        retry: bool,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        let mut ready = self.ready.clone();
+        if *ready.borrow() {
+            return Ok(());
+        }
+        if retry {
+            cx.update(|_, cx| self.view.read(cx).reload())??;
+        }
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
+        let receive = ready.wait_for(|ready| *ready);
+        pin_mut!(receive);
+        match select(receive, timeout).await {
+            Either::Left((result, _)) => {
+                result?;
+            }
+            Either::Right(_) => anyhow::bail!("JavaScript editor did not become ready"),
         }
         Ok(())
     }
