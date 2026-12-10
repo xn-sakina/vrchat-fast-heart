@@ -80,6 +80,11 @@ impl Render for AppRoot {
 }
 
 fn main() -> anyhow::Result<()> {
+    // GPUI 0.2 draws its DirectComposition target above child HWNDs, covering
+    // the embedded WebView2. Use GPUI's HWND swap chain until zed#66368 is available.
+    #[cfg(target_os = "windows")]
+    std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+
     init_logging();
 
     let mut primary_instance = match single_instance::acquire().context(i18n::t(
