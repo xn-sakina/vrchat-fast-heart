@@ -405,7 +405,8 @@ impl InteractiveElement for Button {
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style: ButtonVariant = self.variant;
-        let clickable = !(self.disabled || self.loading) && self.on_click.is_some();
+        let unavailable = self.disabled || self.loading;
+        let clickable = !unavailable && self.on_click.is_some();
         let normal_style = style.normal(self.outline, cx);
         let icon_size = match self.size {
             Size::Size(v) => Size::Size(v * 0.75),
@@ -426,13 +427,19 @@ impl RenderOnce for Button {
                         .tab_stop(self.tab_stop),
                 )
             })
-            .cursor_default()
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .when(self.variant.is_link(), |this| this.cursor_pointer())
+            .map(|this| {
+                if unavailable {
+                    this.cursor_not_allowed()
+                } else if clickable || style.is_link() {
+                    this.cursor_pointer()
+                } else {
+                    this.cursor_default()
+                }
+            })
             .when(cx.theme().shadow && normal_style.shadow, |this| {
                 this.shadow_xs()
             })

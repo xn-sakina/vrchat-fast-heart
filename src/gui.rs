@@ -194,11 +194,11 @@ impl FastHeartApp {
             .with_menu(false)
             .text_size(px(11.))
             .font_semibold()
-            .children(
-                LANGUAGE_OPTIONS
-                    .iter()
-                    .map(|language| Tab::new(language.short_label()).min_w(px(38.))),
-            )
+            .children(LANGUAGE_OPTIONS.iter().map(|language| {
+                Tab::new(language.short_label())
+                    .min_w(px(38.))
+                    .cursor_pointer()
+            }))
             .on_click(cx.listener(|this, index: &usize, window, cx| {
                 if let Some(language) = LANGUAGE_OPTIONS.get(*index).copied() {
                     this.set_language(language, window, cx);
@@ -217,6 +217,7 @@ impl FastHeartApp {
         let status = self.render_device_status_block(cx);
 
         panel(cx)
+            .pr_3()
             .h_full()
             .child(section_heading(
                 i18n::t(self.lang(), i18n::keys::UI_DEVICE),
@@ -234,20 +235,20 @@ impl FastHeartApp {
                         } else {
                             (i18n::keys::UI_DISCONNECT, px(72.))
                         };
-                        this.child(button_with_enabled_state(
+                        this.child(
                             Button::new("disconnect-device")
                                 .label(i18n::t(self.lang(), label))
                                 .primary()
                                 .compact()
                                 .min_w(width)
+                                .disabled(!can_change_device || !connected)
                                 .on_click(cx.listener(|this, _, _window, _cx| {
                                     this.send_ble_command_key(
                                         BleCommand::Disconnect,
                                         i18n::keys::UI_DISCONNECT,
                                     );
                                 })),
-                            can_change_device && connected,
-                        ))
+                        )
                     }),
             )
             .child(
@@ -443,7 +444,9 @@ impl FastHeartApp {
                             );
                         }))
                 })
-                .when(!can_change_device, |this| this.opacity(0.6))
+                .when(!can_change_device, |this| {
+                    this.opacity(0.6).cursor_not_allowed()
+                })
         }));
 
         div()
@@ -493,6 +496,7 @@ impl FastHeartApp {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .cursor_not_allowed()
                         .bg(cx.theme().background.opacity(0.78))
                         .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
                         .child(
@@ -616,7 +620,6 @@ impl FastHeartApp {
                     .child(
                         h_flex().w_full().justify_center().gap_2().child(
                             Button::new("report-toggle")
-                                .cursor_pointer()
                                 .label(self.report_button_label())
                                 .primary()
                                 .disabled(!report_button_enabled)
@@ -780,23 +783,23 @@ impl FastHeartApp {
                     .items_center()
                     .gap_2()
                     .pt_2()
-                    .child(button_with_enabled_state(
+                    .child(
                         Button::new("save-config")
                             .label(i18n::t(self.lang(), i18n::keys::UI_SAVE_CONFIG))
                             .primary()
+                            .disabled(!can_save)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_config(window, cx);
                             })),
-                        can_save,
-                    ))
-                    .child(button_with_enabled_state(
+                    )
+                    .child(
                         Button::new("cancel-config")
                             .label(i18n::t(self.lang(), i18n::keys::UI_CANCEL_CHANGES))
+                            .disabled(!can_cancel)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_config_changes(window, cx);
                             })),
-                        can_cancel,
-                    )),
+                    ),
             );
 
         panel(cx)
@@ -969,18 +972,18 @@ impl FastHeartApp {
             .disabled(!editable)
             .children(REPORT_INTERVAL_OPTIONS_SECS.iter().map(|secs| {
                 let selected = *secs == current;
-                let button = Button::new(("interval-option", *secs))
+                Button::new(("interval-option", *secs))
                     .label(format!("{secs}s"))
                     .min_w(px(48.))
                     .selected(selected)
+                    .disabled(!editable)
                     .map(|button| {
                         if !editable && selected {
                             button.primary()
                         } else {
                             button.outline()
                         }
-                    });
-                button_with_enabled_state(button, editable)
+                    })
             }))
             .on_click(cx.listener(|this, indexes: &Vec<usize>, _window, cx| {
                 if let Some(index) = indexes.first().copied() {
@@ -1176,6 +1179,7 @@ fn windows_window_control(
         .items_center()
         .justify_center()
         .flex_none()
+        .cursor_pointer()
         .text_color(cx.theme().muted_foreground)
         .window_control_area(area)
         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
@@ -1257,14 +1261,6 @@ fn blur_on_out(el: impl IntoElement) -> Stateful<Div> {
 
 fn config_text_input(input: &Entity<InputState>, editable: bool) -> impl IntoElement {
     blur_on_out(TextInput::new(input).w_full().disabled(!editable)).text_size(px(14.))
-}
-
-fn button_with_enabled_state(button: Button, enabled: bool) -> Button {
-    if enabled {
-        button.cursor_pointer()
-    } else {
-        button.disabled(true).cursor_not_allowed()
-    }
 }
 
 fn text_block(text: impl Into<SharedString>, color: gpui::Hsla) -> gpui::Div {

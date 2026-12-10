@@ -1060,13 +1060,10 @@ fn render_mode_picker(
                     })
                     .child(i18n::t(language, label))
                     .when(unavailable, |segment| {
-                        segment
-                            .opacity(0.55)
-                            .cursor_not_allowed()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(i18n::t(language, keys::CHATBOX_WEBVIEW2_UNAVAILABLE))
-                                    .build(window, cx)
-                            })
+                        segment.opacity(0.55).tooltip(move |window, cx| {
+                            Tooltip::new(i18n::t(language, keys::CHATBOX_WEBVIEW2_UNAVAILABLE))
+                                .build(window, cx)
+                        })
                     })
                     .when(!disabled && !unavailable, |segment| {
                         segment
@@ -1075,6 +1072,9 @@ fn render_mode_picker(
                             .hover(move |style| style.text_color(foreground))
                             .focus(move |style| style.border_color(ring))
                             .on_click(move |_, window, cx| select(code_mode, window, cx))
+                    })
+                    .when(disabled || unavailable, |segment| {
+                        segment.cursor_not_allowed()
                     })
             }),
         )

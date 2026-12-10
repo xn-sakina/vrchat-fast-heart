@@ -90,7 +90,8 @@ impl Disableable for Switch {
 impl RenderOnce for Switch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let checked = self.checked;
-        let on_click = self.on_click.clone();
+        let on_click = self.on_click.filter(|_| !self.disabled);
+        let clickable = on_click.is_some();
         let toggle_state = window.use_keyed_state(self.id.clone(), cx, |_, _| checked);
 
         let (bg, toggle_bg) = match checked {
@@ -122,7 +123,12 @@ impl RenderOnce for Switch {
             cx.theme().radius
         };
 
-        div().refine_style(&self.style).child(
+        let root = div()
+            .when(self.disabled, |this| this.cursor_not_allowed())
+            .when(clickable, |this| this.cursor_pointer())
+            .refine_style(&self.style);
+
+        root.child(
             h_flex()
                 .id(self.id.clone())
                 .gap_2()
@@ -196,20 +202,13 @@ impl RenderOnce for Switch {
                         },
                     ))
                 })
-                .when_some(
-                    on_click
-                        .as_ref()
-                        .map(|c| c.clone())
-                        .filter(|_| !self.disabled),
-                    |this, on_click| {
-                        let toggle_state = toggle_state.clone();
-                        this.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            _ = toggle_state.update(cx, |this, _| *this = checked);
-                            on_click(&!checked, window, cx);
-                        })
-                    },
-                ),
+                .when_some(on_click, |this, on_click| {
+                    this.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        _ = toggle_state.update(cx, |this, _| *this = checked);
+                        on_click(&!checked, window, cx);
+                    })
+                }),
         )
     }
 }
