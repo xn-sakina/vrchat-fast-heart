@@ -1367,7 +1367,7 @@ impl FastHeartApp {
         self.pause_report_for_reconnect(&reason);
     }
 
-    fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+    pub(crate) fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
         let should_follow = self.log_should_scroll_to_bottom || self.log_is_at_bottom();
         self.state.logs.push(level, message);
         if should_follow {

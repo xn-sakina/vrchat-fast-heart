@@ -311,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_preserve_saved_code_mode_and_script() {
+        let json = r#"{
+            "osc_host":"127.0.0.1",
+            "osc_port":9000,
+            "osc_path":"/avatar/parameters/HeartRate",
+            "chatbox":{
+                "enabled":true,
+                "template":"BPM {{bpm}}",
+                "code_mode":true,
+                "code":"function render(ctx) { return String(ctx.bpm); }"
+            }
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(settings.chatbox.enabled);
+        assert!(settings.chatbox.code_mode);
+        assert_eq!(settings.chatbox.template, "BPM {{bpm}}");
+        assert_eq!(
+            settings.chatbox.code,
+            "function render(ctx) { return String(ctx.bpm); }"
+        );
+        assert!(settings.chatbox.paused_code.is_none());
+    }
+
+    #[test]
     fn older_config_gets_default_debug_osc_json() {
         let json = r#"{
             "osc_host":"127.0.0.1",

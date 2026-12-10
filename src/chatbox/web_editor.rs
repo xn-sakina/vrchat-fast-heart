@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "windows")]
+use anyhow::Context as _;
 use anyhow::Result;
 use futures::{
     future::{select, Either, Shared},
@@ -80,6 +82,24 @@ impl wry::raw_window_handle::HasWindowHandle for Win32EditorParent {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn webview2_data_dir() -> Result<std::path::PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("LOCALAPPDATA does not identify an absolute directory")?;
+    let directory = local_app_data
+        .join(crate::config::APP_NAME)
+        .join("WebView2");
+    std::fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "Could not create the WebView2 data directory {}",
+            directory.display()
+        )
+    })?;
+    Ok(directory)
+}
+
 pub(crate) struct WebCodeEditor {
     view: Entity<WebView>,
     ready: watch::Receiver<bool>,
@@ -143,7 +163,17 @@ impl WebCodeEditor {
 {HTML}{encoded}</script><script nonce="{nonce}" src="/editor.js" defer></script>"#
         )
         .into_bytes();
-        let builder = WebViewBuilder::new()
+        #[cfg(target_os = "windows")]
+        let mut web_context = wry::WebContext::new(Some(
+            cx.background_executor()
+                .spawn(async { webview2_data_dir() })
+                .await?,
+        ));
+        #[cfg(target_os = "windows")]
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        #[cfg(not(target_os = "windows"))]
+        let builder = WebViewBuilder::new();
+        let builder = builder
             .with_url(format!("{EDITOR_ORIGIN}/"))
             .with_custom_protocol("chatbox-editor".into(), move |_, request| {
                 let uri = request.uri();

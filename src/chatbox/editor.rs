@@ -33,6 +33,7 @@ use crate::chatbox::{
 };
 use crate::gui::{osc_editor, osc_modal_description, style_osc_modal, OSC_EDITOR_FONT};
 use crate::i18n::{self, keys, Language};
+use crate::log_buffer::LogLevel;
 
 const CHATBOX_HIGHLIGHTER: &str = "osc-chatbox";
 const TEXT_EDITOR_HEIGHT: f32 = 121.;
@@ -199,6 +200,7 @@ impl ChatboxDraft {
         }
         let retry = matches!(self.code_editor, EditorState::Failed);
         let load = app.update(cx, |app, cx| app.chatbox_web_editor(window, cx));
+        let app = app.downgrade();
         self.code_editor = EditorState::Loading;
         cx.notify();
         self.editor_task = Some(cx.spawn_in(window, async move |draft, cx| {
@@ -214,7 +216,17 @@ impl ChatboxDraft {
                 let _ = draft.update(cx, |draft, cx| match host {
                     Ok(host) => draft.start_code_editor(&host, window, cx),
                     Err(error) => {
-                        tracing::warn!(%error, "Could not load the JavaScript editor");
+                        tracing::warn!(
+                            error = %format_args!("{error:#}"),
+                            "Could not load the JavaScript editor"
+                        );
+                        if let Some(app) = app.upgrade() {
+                            app.update(cx, |app, cx| {
+                                let message = i18n::t(app.lang(), keys::CHATBOX_CODE_LOAD_FAILED);
+                                app.push_log(LogLevel::Warn, format!("{message} {error:#}"));
+                                cx.notify();
+                            });
+                        }
                         draft.code_editor = EditorState::Failed;
                         cx.notify();
                     }
